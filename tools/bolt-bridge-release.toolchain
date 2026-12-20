@@ -1,0 +1,8 @@
+# Exact pinned toolchain and container used to build reproducible bolt-bridge
+# Linux (x86_64/aarch64 static) and Windows (x86_64-pc-windows-gnu) release
+# binaries. Anyone rebuilding from a digest-bound release tag with Docker or
+# Podman obtains byte-identical binaries and matching SHA-256 / BLAKE3 digests.
+rustc 1.99.1
+libc6-dev 2.43-2ubuntu2.7
+apt-snapshot 20261116T000000Z
+image ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
