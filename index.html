@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>bolt-bridge — Live SHA-1 ↔ SHA-256 Git Bridge Fleet</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; max-width: 1220px; margin: 1.75rem auto; padding: 0 1.25rem; background: #0d1117; color: #e6edf3; line-height: 1.5; }
+  h1 { margin: 0 0 .35rem; font-size: 1.85rem; }
+  .sub { color: #8b949e; margin: 0 0 1.25rem; }
+  .links { display: flex; flex-wrap: wrap; gap: .6rem; margin-bottom: 1.25rem; }
+  .btn { display: inline-block; padding: .4rem .8rem; border-radius: 8px; border: 1px solid #30363d; background: #161b22; color: #58a6ff; text-decoration: none; font-weight: 600; font-size: .88rem; }
+  .btn:hover { border-color: #58a6ff; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 1rem 1.15rem; margin-bottom: 1.25rem; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: .86rem; }
+  th, td { text-align: left; padding: .55rem .45rem; border-bottom: 1px solid #21262d; white-space: nowrap; }
+  th { color: #8b949e; font-weight: 600; }
+  code { background: #0d1117; padding: .12rem .3rem; border-radius: 4px; font-size: .84em; color: #79c0ff; }
+  .ok { display: inline-block; padding: .12rem .45rem; border-radius: 999px; background: #12261e; color: #3fb950; font-weight: 700; font-size: .78rem; border: 1px solid #238636; }
+  .warn { display: inline-block; padding: .12rem .45rem; border-radius: 999px; background: #2d2108; color: #d29922; font-weight: 700; font-size: .78rem; border: 1px solid #9e6a03; }
+  .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: .9rem; margin-bottom: 1.25rem; }
+  .kpi { background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: .95rem 1.15rem; }
+  .kpi-val { font: 700 1.6rem ui-monospace, SFMono-Regular, Menlo, monospace; color: #3fb950; }
+  .kpi-lbl { color: #8b949e; font-size: .84rem; margin-top: .2rem; }
+  a { color: #58a6ff; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .foot { color: #8b949e; font-size: .82rem; margin-top: 1.25rem; }
+</style>
+</head>
+<body>
+  <h1><code>bolt-bridge</code> — Live SHA-1 ↔ Native SHA-256 Git Bridge Fleet</h1>
+  <p class="sub">Real, high-traffic open-source repositories continuously bridged from upstream SHA-1 into native SHA-256 Git every 6 hours, independently verified by canonical 256-bit BLAKE3 (<code>git-bolt 5.0</code>) with live bidirectional push + CAS race canaries.</p>
+
+  <div class="links">
+    <a class="btn" href="https://github.com/servil-software-factory/bolt-bridge">bolt-bridge Repo</a>
+    <a class="btn" href="https://github.com/servil-software-factory/bolt-bridge/blob/main/MIGRATION-GUIDE.md">Phased Migration Guide</a>
+    <a class="btn" href="https://github.com/servil-software-factory/bolt-bridge/blob/main/BENCHMARKS.md">Bare-Metal Benchmarks</a>
+    <a class="btn" href="https://github.com/servil-software-factory/bolt-bridge/blob/main/SPEC.md">Specification</a>
+    <a class="btn" href="https://github.com/servil-software-factory/bolt-bridge/blob/main/audits/v0.3.0/REPORT.md">3-Family Audit Report</a>
+    <a class="btn" href="https://github.com/servil-software-factory/linux-bolt-bridge-exp">torvalds/linux (1.51M commits)</a>
+  </div>
+
+  <div class="summary">
+    <div class="kpi"><div class="kpi-val" id="kpi-repos">—</div><div class="kpi-lbl">Scheduled Live Mirrors Passing</div></div>
+    <div class="kpi"><div class="kpi-val" id="kpi-commits">—</div><div class="kpi-lbl">Commits Verified Every 6 Hours</div></div>
+    <div class="kpi"><div class="kpi-val" id="kpi-canary">—</div><div class="kpi-lbl">Median Live Push Canary</div></div>
+    <div class="kpi"><div class="kpi-val">0 client</div><div class="kpi-lbl">Software Needed on User Laptops</div></div>
+  </div>
+
+  <div class="card">
+    <table>
+      <thead>
+        <tr>
+          <th>Upstream Repo</th>
+          <th>Commits</th>
+          <th>Parity</th>
+          <th>SHA-1 ↔ SHA-256</th>
+          <th>Canonical BLAKE3 (H3)</th>
+          <th>Canary (1→256 / 256→1)</th>
+          <th>Bundle</th>
+          <th>Updated (UTC)</th>
+        </tr>
+      </thead>
+      <tbody id="rows">
+        <tr><td colspan="8">Loading live metrics.json from all five mirrors…</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p class="foot">Every cell above is fetched live in your browser from each mirror repository's <code>metrics.json</code> (zero static hand-copied numbers). Built by <a href="https://github.com/servil-software-factory">Servil Software Factory</a>.</p>
+
+<script>
+const MIRRORS = [
+  { repo: "bridge-live-curl", label: "curl/curl" },
+  { repo: "bridge-live-neovim", label: "neovim/neovim" },
+  { repo: "bridge-live-cpython", label: "python/cpython" },
+  { repo: "bridge-live-go", label: "golang/go" },
+  { repo: "bridge-live-ffmpeg", label: "FFmpeg/FFmpeg" },
+];
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+(async () => {
+  const results = await Promise.all(MIRRORS.map(async m => {
+    const base = `https://servil-software-factory.github.io/${m.repo}/`;
+    try {
+      const res = await fetch(`${base}metrics.json`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ...m, base, data: await res.json() };
+    } catch (e) {
+      return { ...m, base, error: String(e) };
+    }
+  }));
+  const tbody = document.getElementById("rows");
+  tbody.innerHTML = "";
+  let okCount = 0, totalCommits = 0, canaryMs = [];
+  for (const r of results) {
+    const tr = document.createElement("tr");
+    if (r.error) {
+      tr.innerHTML = `<td><a href="${r.base}">${esc(r.label)}</a></td><td colspan="7"><span class="warn">ERROR: ${esc(r.error)}</span></td>`;
+    } else {
+      const d = r.data;
+      const allOk = d.parity_verified && d.canary_cas_conflict_rejected && (d.index_fetch_verified !== false);
+      if (allOk) okCount++;
+      totalCommits += Number(d.commit_count || 0);
+      if (d.canary_sha1_to_sha256_ms) canaryMs.push(d.canary_sha1_to_sha256_ms);
+      if (d.canary_sha256_to_sha1_ms) canaryMs.push(d.canary_sha256_to_sha1_ms);
+      const mb = d.bundle ? `${(d.bundle.bytes / 1e6).toFixed(1)} MB` : "—";
+      const ts = (d.updated_utc || "").replace(/^20\d\d-/, "").replace("T", " ").replace(/:\d\dZ$/, "Z");
+      tr.innerHTML = `
+        <td><a href="${r.base}"><strong>${esc(d.name)}</strong></a> (<code>${esc(d.branch)}</code>) · <a href="https://github.com/servil-software-factory/${r.repo}" style="font-size:.82em;color:#8b949e">repo</a></td>
+        <td><strong>${Number(d.commit_count).toLocaleString()}</strong></td>
+        <td><span class="${allOk ? 'ok' : 'warn'}">${allOk ? 'PASS' : 'CHECK'}</span>${d.index_fetch_verified ? ' <span class="ok">index</span>' : ''}</td>
+        <td><code>${esc((d.sha1_tip||'').slice(0,8))}</code> ↔ <code>${esc((d.sha256_tip||'').slice(0,8))}</code></td>
+        <td><code>b3:${esc((d.blake3_tip||'').slice(0,12))}…</code></td>
+        <td>${Number(d.canary_sha1_to_sha256_ms).toFixed(1)} / ${Number(d.canary_sha256_to_sha1_ms).toFixed(1)} ms</td>
+        <td>${esc(mb)}</td>
+        <td><code>${esc(ts)}</code></td>`;
+    }
+    tbody.appendChild(tr);
+  }
+  document.getElementById("kpi-repos").textContent = `${okCount} / ${MIRRORS.length}`;
+  document.getElementById("kpi-commits").textContent = totalCommits.toLocaleString();
+  if (canaryMs.length) {
+    canaryMs.sort((a,b) => a - b);
+    const med = canaryMs[Math.floor(canaryMs.length / 2)];
+    document.getElementById("kpi-canary").textContent = `${med.toFixed(1)} ms`;
+  }
+})();
+</script>
+</body>
+</html>
