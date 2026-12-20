@@ -113,5 +113,9 @@ fn stamp_install_and_blake3_ref_validate_release_tags_and_sidecars() {
         assert!(String::from_utf8_lossy(&unstamped.stderr).contains("source copy of install.sh"));
     }
 
+    // 6. Verify release script uses GNU+BSD-compatible mktemp XXXXXX template.
+    let rel_sh = fs::read_to_string(root.join("tools/bolt-bridge-release.sh")).unwrap();
+    assert!(rel_sh.contains(".tmp.XXXXXX"), "bolt-bridge-release.sh mktemp template must end in XXXXXX");
+
     let _ = fs::remove_dir_all(&td);
 }

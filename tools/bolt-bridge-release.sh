@@ -125,7 +125,7 @@ PY
 
 mkdir -p dist
 for suffix in "" ".sha256" ".b3"; do
-	tmp=$(mktemp "dist/.${name}${suffix}.tmp.$$")
+	tmp=$(mktemp "dist/.${name}${suffix}.tmp.XXXXXX")
 	cp "$stage/${name}${suffix}" "$tmp"
 	chmod 644 "$tmp"
 	if [ -z "$suffix" ]; then
