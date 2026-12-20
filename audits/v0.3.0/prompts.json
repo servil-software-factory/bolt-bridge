@@ -1,0 +1,91 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v0.3.0",
+  "repository": "https://github.com/servil-software-factory/bolt-bridge",
+  "base_ref": "initial-release",
+  "candidate_commit": "f7e7d8dfb5bda57ce504078c78fd73e622d738bd",
+  "candidate_bolt_id": "fkgngjascbhaga87ncn82xvnp0ranwrw9qhp64dtggz8bv19qbtg",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "max_tokens": 128000,
+      "reasoning_max_tokens": 64000,
+      "min_output_tokens": 32000,
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "max_tokens": 256000,
+      "reasoning_effort": "high",
+      "min_output_tokens": 32000,
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 256000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "max_tokens": 128000,
+      "reasoning_effort": "high",
+      "min_output_tokens": 32000,
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "p01-bridge-git-cli",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/lib.rs",
+        "src/error.rs",
+        "src/git.rs",
+        "src/bridge.rs",
+        "src/main.rs",
+        "SPEC.md",
+        "SECURITY.md"
+      ],
+      "bytes": 92942,
+      "lines": 2009,
+      "sha256": "abf21d400497af84539533cc6ab6ca1dd06c0499b80045ee6d9e11daaa67840d",
+      "blake3": "08f658bf4b8b23a5910a032cbbd61b7efb98ede1db9f9273e36102a9ececebfc"
+    },
+    {
+      "name": "p02-store-translate-migrate",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/store.rs",
+        "src/translate.rs",
+        "src/migrate.rs",
+        "tools/mirror_ci.py",
+        "SPEC.md"
+      ],
+      "bytes": 85808,
+      "lines": 1797,
+      "sha256": "df1b0284a8555885cd60c78fe67cfa03eb481c64ffff27073533427e198a554f",
+      "blake3": "4f5ce9a4ed5def861b016d726f1a55c3578b150bc54eca8c10fe47f6d9e64e29"
+    }
+  ]
+}

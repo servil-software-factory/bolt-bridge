@@ -1,0 +1,59 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v0.3.0",
+  "repository": "https://github.com/servil-software-factory/bolt-bridge",
+  "base_ref": "initial-release",
+  "candidate_commit": "f7e7d8dfb5bda57ce504078c78fd73e622d738bd",
+  "candidate_bolt_id": "fkgngjascbhaga87ncn82xvnp0ranwrw9qhp64dtggz8bv19qbtg",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "max_tokens": 128000,
+      "reasoning_max_tokens": 64000,
+      "min_output_tokens": 32000,
+      "temperature": 0.2
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "max_tokens": 256000,
+      "reasoning_effort": "high",
+      "min_output_tokens": 32000,
+      "temperature": 0.2
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "max_tokens": 128000,
+      "reasoning_effort": "high",
+      "min_output_tokens": 32000,
+      "temperature": 0.2
+    }
+  ],
+  "partitions": [
+    {
+      "name": "p01-bridge-git-cli",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/lib.rs",
+        "src/error.rs",
+        "src/git.rs",
+        "src/bridge.rs",
+        "src/main.rs",
+        "SPEC.md",
+        "SECURITY.md"
+      ]
+    },
+    {
+      "name": "p02-store-translate-migrate",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/store.rs",
+        "src/translate.rs",
+        "src/migrate.rs",
+        "tools/mirror_ci.py",
+        "SPEC.md"
+      ]
+    }
+  ]
+}
