@@ -19,6 +19,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -127,11 +128,38 @@ def run_canary(exe: str, base_env: dict) -> dict:
         run(["git", "push", "-q", "origin", "main"], c2, env)
         ms_2to1 = (time.perf_counter() - t0) * 1000.0
 
+        # Real simultaneous SHA-1 vs SHA-256 push race: EXACTLY one must win and parity must hold!
+        run(["git", "fetch", "-q", "origin"], c1, env)
+        run(["git", "reset", "-q", "--hard", "origin/main"], c1, env)
+        (c1 / "canary.txt").write_text("race sha1\n", encoding="utf-8")
+        run(["git", "add", "canary.txt"], c1, env)
+        run(["git", "commit", "-q", "-m", "race sha1"], c1, env)
+        (c2 / "canary.txt").write_text("race sha256\n", encoding="utf-8")
+        run(["git", "add", "canary.txt"], c2, env)
+        run(["git", "commit", "-q", "-m", "race sha256"], c2, env)
+
+        race_rc = [None, None]
+        barrier = threading.Barrier(2)
+
+        def racer(idx, wt):
+            barrier.wait()
+            race_rc[idx] = run(["git", "push", "origin", "main"], wt, env, check=False).returncode
+
+        t1 = threading.Thread(target=racer, args=(0, c1))
+        t2 = threading.Thread(target=racer, args=(1, c2))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        single_winner = (race_rc[0] == 0) != (race_rc[1] == 0)
+        if not single_winner:
+            raise RuntimeError(f"concurrent SHA-1 vs SHA-256 push race violated single-winner CAS: rcs={race_rc}")
+
         run([exe, "verify", str(s1), str(s2)], td, env)
         return {
             "canary_sha1_to_sha256_ms": round(ms_1to2, 2),
             "canary_sha256_to_sha1_ms": round(ms_2to1, 2),
-            "canary_cas_conflict_rejected": cas_rejected,
+            "canary_cas_conflict_rejected": bool(cas_rejected and single_winner),
         }
     finally:
         shutil.rmtree(td, ignore_errors=True)
@@ -180,16 +208,19 @@ def main() -> int:
     fetch_s = time.perf_counter() - t_fetch0
     new_tip = run(["git", "--git-dir", str(sha1), "rev-parse", ref], env=env).stdout.strip()
 
+    repack_sentinel = sha256 / ".bolt-bridge-repacked-v1"
     t_sync0 = time.perf_counter()
     if cold or not (sha256 / "bolt-rev").exists():
         run([bolt_bridge_bin, "migrate", str(sha1), str(sha256), "--ref", ref], env=env)
-        # Delta-compress the cold Packfile v2 once so Actions caches & native SHA-256 bundles stay ~15x smaller!
-        run(["git", "--git-dir", str(sha256), "repack", "-a", "-d", "-q"], env=env)
         mode = "migrate"
     else:
         run([bolt_bridge_bin, "sync", str(sha1), str(sha256), "--ref", ref], env=env)
         mode = "sync"
     sync_s = time.perf_counter() - t_sync0
+    if not repack_sentinel.exists():
+        # Delta-compress the initial Packfile v2 once so Actions caches & native SHA-256 bundles shrink ~15x!
+        run(["git", "--git-dir", str(sha256), "repack", "-a", "-d", "-q"], env=env)
+        repack_sentinel.write_text("1\n", encoding="utf-8")
 
     t_ver0 = time.perf_counter()
     run([bolt_bridge_bin, "verify", str(sha1), str(sha256)], env=env)
@@ -205,10 +236,22 @@ def main() -> int:
         new_commits = commit_count
 
     b3_tip = ""
+    index_fetch_ok = False
     if git_bolt_bin:
         p = run([git_bolt_bin, "id", ref], cwd=sha256, env=env, check=False)
         if p.returncode == 0:
             b3_tip = p.stdout.strip().splitlines()[0].strip()
+            # Prove cross-format git-bolt 5.0 commit lookup index works on the live native SHA-256 repo!
+            idx_td = Path(tempfile.mkdtemp(prefix="bolt-index-check-"))
+            try:
+                run(["git", "init", "-q", "-b", "check", "--object-format=sha256"], idx_td, env)
+                run([git_bolt_bin, "index", "fetch", str(sha256), b3_tip, "--into", "refs/heads/fetched"], idx_td, env)
+                got = run(["git", "rev-parse", "refs/heads/fetched"], idx_td, env).stdout.strip()
+                if got != sha256_tip:
+                    raise RuntimeError(f"git-bolt index fetch mismatch: got {got}, expected {sha256_tip}")
+                index_fetch_ok = True
+            finally:
+                shutil.rmtree(idx_td, ignore_errors=True)
 
     canary = run_canary(bolt_bridge_bin, env)
 
@@ -237,6 +280,7 @@ def main() -> int:
         "bridge_s": round(sync_s, 3),
         "verify_s": round(verify_s, 3),
         "parity_verified": True,
+        "index_fetch_verified": index_fetch_ok,
         **canary,
         "bundle": bundle_info,
     }

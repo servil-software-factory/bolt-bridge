@@ -43,9 +43,11 @@ We run [`tools/mirror_ci.py`](tools/mirror_ci.py) (driving standard `bolt-bridge
 
 | Upstream Project | Live Mirror Repository | Live Dashboard | Scale |
 |---|---|---|---|
-| **`curl/curl`** (`master`) | [`servil-software-factory/bridge-live-curl`](https://github.com/servil-software-factory/bridge-live-curl) | [Live status](https://servil-software-factory.github.io/bridge-live-curl/) | ~41k commits, ~302k objects |
-| **`neovim/neovim`** (`master`) | [`servil-software-factory/bridge-live-neovim`](https://github.com/servil-software-factory/bridge-live-neovim) | [Live status](https://servil-software-factory.github.io/bridge-live-neovim/) | ~39k commits, ~334k objects |
-| **`python/cpython`** (`main`) | [`servil-software-factory/bridge-live-cpython`](https://github.com/servil-software-factory/bridge-live-cpython) | [Live status](https://servil-software-factory.github.io/bridge-live-cpython/) | ~135k commits, ~980k objects |
+| **`curl/curl`** (`master`) | [`servil-software-factory/bridge-live-curl`](https://github.com/servil-software-factory/bridge-live-curl) | [Live status](https://servil-software-factory.github.io/bridge-live-curl/) | ~41k commits, ~303k objects |
+| **`neovim/neovim`** (`master`) | [`servil-software-factory/bridge-live-neovim`](https://github.com/servil-software-factory/bridge-live-neovim) | [Live status](https://servil-software-factory.github.io/bridge-live-neovim/) | ~39k commits, ~335k objects |
+| **`python/cpython`** (`main`) | [`servil-software-factory/bridge-live-cpython`](https://github.com/servil-software-factory/bridge-live-cpython) | [Live status](https://servil-software-factory.github.io/bridge-live-cpython/) | ~135k commits, ~981k objects |
+| **`golang/go`** (`master`) | [`servil-software-factory/bridge-live-go`](https://github.com/servil-software-factory/bridge-live-go) | [Live status](https://servil-software-factory.github.io/bridge-live-go/) | ~66k commits, Go compiler & stdlib |
+| **`FFmpeg/FFmpeg`** (`master`) | [`servil-software-factory/bridge-live-ffmpeg`](https://github.com/servil-software-factory/bridge-live-ffmpeg) | [Live status](https://servil-software-factory.github.io/bridge-live-ffmpeg/) | ~118k commits, C/ASM multimedia |
 | **`torvalds/linux`** (`master`) | [`servil-software-factory/linux-bolt-bridge-exp`](https://github.com/servil-software-factory/linux-bolt-bridge-exp) | Full 1.51M-commit `refs/bolt/index` | ~1.51M commits, ~12.05M objects |
 
 ---
