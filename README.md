@@ -39,7 +39,9 @@ Git has supported native SHA-256 repositories (`git init --object-format=sha256`
 
 ## Live Continuously Updated High-Traffic Bridged Test Repositories
 
-We run [`tools/mirror_ci.py`](tools/mirror_ci.py) (driving standard `bolt-bridge migrate`, `sync`, and `verify`) continuously on GitHub Actions to bridge real, high-traffic open-source repositories from upstream SHA-1 into native SHA-256 — verifying 100% canonical BLAKE3 parity and running a live bidirectional SHA-256 → SHA-1 push + CAS race canary on every run:
+**[Live Fleet Dashboard → `servil-software-factory.github.io/bolt-bridge`](https://servil-software-factory.github.io/bolt-bridge/)**
+
+We run [`tools/mirror_ci.py`](tools/mirror_ci.py) (driving standard `bolt-bridge migrate`, `sync`, and `verify`) continuously on GitHub Actions to bridge real, high-traffic open-source repositories from upstream SHA-1 into native SHA-256 — verifying 100% canonical BLAKE3 parity, `git-bolt 5.0` commit lookup index fetch, and a live simultaneous SHA-1 vs. SHA-256 push + CAS race canary on every run:
 
 | Upstream Project | Live Mirror Repository | Live Dashboard | Scale |
 |---|---|---|---|
