@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Install hash-verified cargo-nextest
+        run: sh tools/ci-tools.sh nextest
+
+      - name: Run full landing gate on Linux (includes planted-fault controls)
+        if: matrix.os == 'ubuntu-24.04'
+        run: python3 tools/land.py
+
+      - name: Run landing gate without serial planted-fault controls on macOS
+        if: matrix.os == 'macos-15'
+        run: python3 tools/land.py --no-controls
+
+      - name: Package dry-run check
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo package --locked --no-verify
+
+      - name: Run causal RED->GREEN check on pull requests (cargo-causal)
+        if: github.event_name == 'pull_request' && matrix.os == 'ubuntu-24.04'
+        env:
+          CARGO_CAUSAL_REPO: https://github.com/servil-software-factory/cargo-causal.git
+          CARGO_CAUSAL_SHA: 64e0bccce3ed4e5269c8dbfeeb66a769e15eb3b9
+          CARGO_CAUSAL_PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/cargo-causal-src
+          git init --quiet /tmp/cargo-causal-src
+          git -C /tmp/cargo-causal-src fetch --quiet --depth=1 "$CARGO_CAUSAL_REPO" "$CARGO_CAUSAL_SHA"
+          git -C /tmp/cargo-causal-src checkout --quiet --detach FETCH_HEAD
+          got=$(git -C /tmp/cargo-causal-src rev-parse HEAD)
+          [ "$got" = "$CARGO_CAUSAL_SHA" ]
+          cargo build --release --locked --manifest-path /tmp/cargo-causal-src/Cargo.toml
+          /tmp/cargo-causal-src/target/release/cargo-causal \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}" \
+            --locked \
+            --github-step-summary
+
+  msrv:
+    name: MSRV (Rust 1.89)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: '1.89.0'
+      - run: cargo check --locked --all-targets
+
+  windows:
+    name: tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - name: Run Rust unit and integration tests
+        run: cargo test --locked --no-fail-fast
+
+  dependency-policy:
+    name: dependency policy (cargo-deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - name: Install hash-verified cargo-deny and check
+        run: |
+          sh tools/ci-tools.sh cargo-deny
+          cargo deny check

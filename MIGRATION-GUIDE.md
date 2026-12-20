@@ -1,0 +1,133 @@
+# Phased Migration Guide: Moving from Git SHA-1 to Native SHA-256 Without a Flag Day
+
+This guide walks through migrating a real team or open-source project from SHA-1 Git to native SHA-256 Git (`extensions.objectFormat = sha256`) **at your own pace**, with zero downtime, zero required client software, and a clean rollback at every stage.
+
+---
+
+## The Core Idea: Four Reversible Phases
+
+Instead of asking every developer, CI pipeline, downstream packager, and hosting forge to switch on the same weekend, split the migration into four low-risk phases:
+
+```text
+Phase 0: Shadow SHA-256 Mirror (read-only)
+   └─ Zero impact on existing SHA-1 users; proves full history translates with 100% BLAKE3 parity.
+
+Phase 1: Bidirectional Bridge (opt-in SHA-256 writers)
+   └─ SHA-1 remains default; volunteers & new CI jobs push/pull native SHA-256 seamlessly.
+
+Phase 2: SHA-256 Primary + Legacy SHA-1 Bridge
+   └─ New clones & main CI use native SHA-256; remaining SHA-1 tools/users keep working via bridge.
+
+Phase 3: Retire SHA-1 Endpoint
+   └─ Archive SHA-1 repo (or keep read-only mirror) once SHA-1 traffic drops to zero.
+```
+
+---
+
+## Phase 0 — Shadow Native SHA-256 Mirror (Zero Risk)
+
+Start by creating a native SHA-256 mirror of your existing SHA-1 repository and verifying 100% canonical 256-bit BLAKE3 parity across every branch and tag:
+
+```sh
+# Create an empty bare native SHA-256 repository
+git init --bare -b main --object-format=sha256 /srv/git/project-sha256.git
+
+# Bulk-migrate all branches & tags via the unified Packfile v2 engine
+bolt-bridge migrate /srv/git/project-sha1.git /srv/git/project-sha256.git --all
+
+# Independently verify 100% canonical 256-bit BLAKE3 parity across every ref
+bolt-bridge verify /srv/git/project-sha1.git /srv/git/project-sha256.git
+```
+
+Keep it continuously synced via cron or systemd timer (no hooks on your production SHA-1 repo yet!):
+
+```sh
+bolt-bridge sync /srv/git/project-sha1.git /srv/git/project-sha256.git --all --prune
+```
+
+**What you learn in Phase 0:**
+- Confirms your repository history has zero unsupported submodule gitlinks (`160000`).
+- Lets CI engineers and curious developers clone `/srv/git/project-sha256.git` read-only and verify build/test tooling on native SHA-256 Git before anyone pushes a commit.
+
+---
+
+## Phase 1 — Turn On Bidirectional Sync (Opt-In SHA-256 Writers)
+
+Once Phase 0 is clean, install the linearizable `pre-receive` and `post-receive` hooks on **both** bare repositories with one command (refusing to clobber existing foreign hooks unless `--force` is passed; `--lock` defaults deterministically to `/srv/git/project-sha1.git/bolt-bridge.lock`):
+
+```sh
+bolt-bridge init-pair /srv/git/project-sha1.git /srv/git/project-sha256.git
+```
+
+Verify both endpoints are healthy:
+
+```sh
+bolt-bridge status /srv/git/project-sha1.git /srv/git/project-sha256.git
+bolt-bridge verify /srv/git/project-sha1.git /srv/git/project-sha256.git
+```
+
+**What happens now:**
+- **Existing SHA-1 users change nothing.** Their normal `git push` invokes `pre-receive`, translates only the newly pushed commits (`O(delta)` tree reuse), checks 256-bit BLAKE3 parity, updates the SHA-256 repo atomically in ~60 ms, and completes normally.
+- **Early-adopter SHA-256 users clone `/srv/git/project-sha256.git`** with stock Git (`git clone ssh://.../project-sha256.git`). When they `git push`, `pre-receive` bridges their commits back to `/srv/git/project-sha1.git` atomically in ~60 ms.
+- **What if two people push to `main` simultaneously (one on SHA-1, one on SHA-256)?** The shared OS file lock serializes the pair; the first push succeeds on both repos, and the second fails compare-and-swap (CAS) with exit code `4` and a clear message asking them to `git pull --rebase` and push again. Neither server ever diverges.
+- **What if a push updates 5 branches and branch #4 conflicts?** `bolt-bridge` validates and stages every ref first, then commits all peer refs in **one** atomic `git update-ref --stdin` transaction. Zero partial updates ever leak onto the peer.
+
+### What if a SHA-1 user and a SHA-256 user need to reference the same commit in an issue or chat?
+
+Both servers maintain `git-bolt 5.0`'s hidden commit lookup index (`refs/bolt/index` v2). Both commits share the **exact same 52-character lowercase Crockford Base32 BLAKE3 ID** (`b3:...`), and anyone with `git-bolt` can resolve or fetch it from either server:
+
+```sh
+# Print the shared format-independent 256-bit BLAKE3 ID of any commit
+git bolt id HEAD
+
+# Fetch any commit directly by its shared BLAKE3 ID (even untagged!)
+git bolt index fetch origin <52-char-b3-id> --into refs/heads/review
+```
+
+---
+
+## Using Native SHA-256 Locally Against a SHA-1 Forge (e.g., GitHub)
+
+Even when your upstream forge (like GitHub) only speaks SHA-1, you can still maintain a continuously verified native SHA-256 mirror or worktree:
+
+### Option A — Automated CI Mirror & Native SHA-256 Bundles (`tools/mirror_ci.py`)
+Run [`tools/mirror_ci.py`](tools/mirror_ci.py) on a schedule (e.g. every 6 hours in GitHub Actions) — it orchestrates standard `git fetch`, `bolt-bridge migrate`/`sync`, `bolt-bridge verify`, a live bidirectional SHA-256 → SHA-1 push canary + CAS conflict check, and `git bundle create` to publish a verifiable native SHA-256 `.bundle` + `STATUS.md` + `metrics.json` + `index.html`:
+
+```sh
+python3 tools/mirror_ci.py \
+  --name curl/curl \
+  --upstream https://github.com/curl/curl.git \
+  --branch master \
+  --sha1 ./work/sha1.git \
+  --sha256 ./work/sha256.git \
+  --out ./status \
+  --bundle-out ./status/curl-sha256.bundle
+```
+
+Anyone wanting a native SHA-256 clone downloads the verified bundle and runs plain `git clone curl-sha256.bundle`.
+
+### Option B — Local Paired SHA-1 ↔ SHA-256 Bridge for Day-to-Day Work
+1. Keep a local bare SHA-1 mirror tracking GitHub (`~/mirrors/proj-sha1.git`) paired with `~/mirrors/proj-sha256.git` via `bolt-bridge init-pair`.
+2. Pull from GitHub into `proj-sha1.git` and run `bolt-bridge sync proj-sha1.git proj-sha256.git --all`.
+3. Clone `proj-sha256.git` as your daily native SHA-256 working directory, commit and push natively to `proj-sha256.git` (which bridges straight back to `proj-sha1.git`), and push `proj-sha1.git` back to GitHub!
+
+---
+
+## Repositories with Submodules
+
+Because a 20-byte SHA-1 submodule gitlink (`160000`) is invalid in a native SHA-256 tree and has no format-independent canonical BLAKE3 identity without a separate submodule protocol, `bolt-bridge` fails closed with exit code `1` naming the exact submodule path and commit OID rather than weakening canonical 256-bit BLAKE3 verification. Convert submodules to standard dependencies or subtree imports before enabling `bolt-bridge`.
+
+---
+
+## Phase 2 & Phase 3 — Flipping Primary & Retiring SHA-1
+
+- **Phase 2:** Update docs, clone URLs, and primary CI jobs to point to `project-sha256.git`. Keep `project-sha1.git` wired through `bolt-bridge` so older build bots and contributors who haven't upgraded yet continue working without interruption.
+- **Rollback at any moment:** Because `project-sha1.git` is always 100% up-to-date and cryptographically verified on every push, rolling back to SHA-1-only is simply removing `hooks/pre-receive` and `hooks/post-receive` from `project-sha1.git`. Zero history is ever lost.
+- **Phase 3:** When server logs show zero SHA-1 pushes, remove the bridge hooks from `project-sha256.git` and either retire `project-sha1.git` or keep it as a one-way read-only archive mirror via `bolt-bridge sync`.
+
+---
+
+## Important Operational Notes
+
+- **Commit & tag signatures:** Signatures over SHA-1 OIDs (`gpgsig`, PGP/SSH tag signatures) cannot mathematically verify over SHA-256 OIDs and are stripped on the opposite side. If you need end-to-end cryptographic integrity that survives SHA-1 ↔ SHA-256 migration intact, enable [`git-bolt`](https://github.com/servil-software-factory/git-bolt) (`Bolt-Tree` / `Bolt-Commit` anchor tags and `bolt-links blake3-v3` headers translate across formats with identical 256-bit BLAKE3 digests).
+- **Backup & crash recovery:** All local reverse shards (`bolt-rev/`, `bolt-obj-b3/`) are BLAKE3-checksummed, written atomically via temp+rename **before** the single atomic ref + `refs/bolt/index` transaction commits. If a local shard is ever damaged on disk, `bolt-bridge` fails closed with exit code `3` rather than trusting corrupt state; re-running `bolt-bridge migrate --all` rebuilds clean stores deterministically without ever deleting shards up front.
