@@ -42,7 +42,8 @@ fn next_val(flag: &str, it: &mut std::slice::Iter<'_, String>) -> Result<String,
 }
 
 fn run() -> Result<(), BridgeError> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> =
+        std::env::args_os().skip(1).map(|a| a.into_string().map_err(|_| BridgeError::general("non-UTF-8 command-line argument"))).collect::<Result<_, _>>()?;
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print!("{}", usage());
         return Ok(());

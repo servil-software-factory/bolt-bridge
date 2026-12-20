@@ -315,6 +315,6 @@ fn git_bolt_v5_stamped_commits_and_gbix_v2_index_interoperate_across_sha1_and_sh
 
 #[test]
 fn windows_verbatim_unc_prefix_is_stripped_for_git_dir() {
-    assert_eq!(bolt_bridge::strip_windows_verbatim_prefix(r"\\?\C:\Users\runner\repo.git"), r"C:\Users\runner\repo.git");
-    assert_eq!(bolt_bridge::strip_windows_verbatim_prefix("/tmp/repo.git"), "/tmp/repo.git");
+    assert_eq!(bolt_bridge::strip_windows_verbatim_prefix(r"\\?\C:\Users\runner\repo.git").as_ref(), r"C:\Users\runner\repo.git");
+    assert_eq!(bolt_bridge::strip_windows_verbatim_prefix("/tmp/repo.git").as_ref(), "/tmp/repo.git");
 }

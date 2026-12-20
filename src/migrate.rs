@@ -3,10 +3,11 @@
 //! non-tautological destination tip verification, and single-transaction atomic ref + index commit.
 
 use crate::error::BridgeError;
-use crate::git::{RefTxOp, RepoPair, acquire_lock};
+use crate::git::{RefTxOp, RepoPair, acquire_lock, is_reserved_bridge_ref};
 use crate::store::{build_index_commit, save_obj_b3_entries, save_rev_map_entries};
 use crate::translate::{
-    MAX_TAG_DEPTH, VerifiedCommit, fail_submodule, mk_canon_entry, parse_commit_raw, parse_raw_tree, parse_tag_raw, rewrite_commit_bytes, rewrite_tag_bytes,
+    MAX_TAG_DEPTH, VerifiedCommit, compute_tree_b3, fail_submodule, mk_canon_entry, parse_commit_raw, parse_raw_tree, parse_tag_raw, rewrite_commit_bytes,
+    rewrite_tag_bytes,
 };
 use flate2::{Compression, write::ZlibEncoder};
 use git_bolt::canonical::{B3Digest, CanonicalTreeTargetOid, ContextKeys, H3Digest, encode_canonical_tree_oid, sanitize_for_tty};
@@ -188,7 +189,7 @@ impl PackWriter {
             ObjectFormat::Sha256 => h2.finalize().to_vec(),
         };
         f.write_all(&trailer).map_err(|e| BridgeError::general(e.to_string()))?;
-        f.flush().map_err(|e| BridgeError::general(e.to_string()))?;
+        f.sync_all().map_err(|e| BridgeError::general(e.to_string()))?;
         Ok((self.path, git_bolt::hex::to_hex(&trailer)))
     }
 }
@@ -209,15 +210,26 @@ pub fn cmd_migrate(
     let _guard = acquire_lock(&lock_file)?;
 
     let mut targets: Vec<(String, String, GitOid)> = Vec::new();
+    let mut seen_dst_refs: FxHashSet<String> = FxHashSet::default();
     if all {
         for (name, oid) in pair.src.list_refs(&["refs/heads", "refs/tags"])? {
-            if name == INDEX_REF {
+            if is_reserved_bridge_ref(&name) {
                 continue;
             }
             targets.push((name.clone(), name, oid));
         }
     } else {
         for r in refs {
+            if is_reserved_bridge_ref(&r.src_ref) || is_reserved_bridge_ref(&r.dst_ref) {
+                return Err(BridgeError::general(format!(
+                    "refusing to migrate reserved ref {:?} -> {:?}",
+                    sanitize_for_tty(&r.src_ref),
+                    sanitize_for_tty(&r.dst_ref)
+                )));
+            }
+            if !seen_dst_refs.insert(r.dst_ref.clone()) {
+                return Err(BridgeError::general(format!("duplicate destination ref {:?}", sanitize_for_tty(&r.dst_ref))));
+            }
             pair.src.validate_refname(&r.src_ref)?;
             pair.dst.validate_refname(&r.dst_ref)?;
             let oid = pair
@@ -231,38 +243,49 @@ pub fn cmd_migrate(
         return Err(BridgeError::general("no refs selected to migrate (specify --all or --ref refs/heads/<branch>)"));
     }
 
-    let mut rev_args: Vec<String> = vec!["rev-list".into(), "--objects".into(), "--no-object-names".into()];
+    // Pass unique tip OIDs via `--stdin` so repos with thousands of tags never hit OS ARG_MAX / Windows 32K limits.
+    let mut rev_stdin = Vec::with_capacity(targets.len() * 65);
     let mut unique_tips: FxHashSet<GitOid> = FxHashSet::default();
     for (_, _, oid) in &targets {
         if unique_tips.insert(*oid) {
-            rev_args.push(oid.to_hex());
+            rev_stdin.extend_from_slice(oid.to_hex().as_bytes());
+            rev_stdin.push(b'\n');
         }
     }
-    let rev_arg_refs: Vec<&str> = rev_args.iter().map(String::as_str).collect();
-    let reachable_bytes = pair.src.run(&rev_arg_refs, None)?;
+    let reachable_bytes = pair.src.run(&["rev-list", "--objects", "--no-object-names", "--stdin"], Some(&rev_stdin))?;
     let reachable_oids: Vec<String> = String::from_utf8_lossy(&reachable_bytes).lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
     let total_expected = u32::try_from(reachable_oids.len()).map_err(|_| BridgeError::general("reachable object count exceeds u32::MAX"))?;
 
     let pack_dir = pair.dst.dir().join("objects/pack");
     fs::create_dir_all(&pack_dir).map_err(|e| BridgeError::general(format!("create objects/pack: {e}")))?;
+    // Sweep any stale `.bolt-bridge-stage-*` directories left by an earlier SIGKILL/power loss.
+    if let Ok(rd) = fs::read_dir(&pack_dir) {
+        for ent in rd.flatten() {
+            if let Some(name) = ent.file_name().to_str()
+                && name.starts_with(".bolt-bridge-stage-")
+            {
+                let _ = fs::remove_dir_all(ent.path());
+            }
+        }
+    }
     let stage_dir = pack_dir.join(format!(".bolt-bridge-stage-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&stage_dir);
     fs::create_dir_all(&stage_dir).map_err(|e| BridgeError::general(format!("create stage dir: {e}")))?;
     let _stage_cleanup = StageGuard(stage_dir.clone());
 
     let tmp_pack_path = stage_dir.join("incoming.pack");
     let writer = Mutex::new(PackWriter::create(tmp_pack_path, pair.dst.fmt(), total_expected)?);
 
-    let mut cat = pair
-        .src
-        .cmd()
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| BridgeError::general(format!("spawn cat-file --batch: {e}")))?;
-    let mut cat_in = cat.stdin.take().ok_or_else(|| BridgeError::general("missing cat-file stdin"))?;
+    let mut cat = ChildGuard(
+        pair.src
+            .cmd()
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| BridgeError::general(format!("spawn cat-file --batch: {e}")))?,
+    );
+    let mut cat_in = cat.0.stdin.take().ok_or_else(|| BridgeError::general("missing cat-file stdin"))?;
     let feed_oids = reachable_oids.clone();
     let feeder = std::thread::spawn(move || -> std::io::Result<()> {
         let mut bw = BufWriter::with_capacity(256 * 1024, &mut cat_in);
@@ -272,7 +295,7 @@ pub fn cmd_migrate(
         }
         bw.flush()
     });
-    let mut cat_out = BufReader::with_capacity(1024 * 1024, cat.stdout.take().ok_or_else(|| BridgeError::general("missing cat-file stdout"))?);
+    let mut cat_out = BufReader::with_capacity(1024 * 1024, cat.0.stdout.take().ok_or_else(|| BridgeError::general("missing cat-file stdout"))?);
 
     let ctx = ContextKeys::new();
     let mut blob_map: FxHashMap<GitOid, (GitOid, B3Digest)> = FxHashMap::default();
@@ -356,7 +379,7 @@ pub fn cmd_migrate(
         stats.blobs_migrated += flush_blobs(&mut blob_batch, &mut blob_map, &writer, pair.dst.fmt(), &ctx)?;
     }
     let _ = feeder.join();
-    let cat_status = cat.wait().map_err(|e| BridgeError::general(format!("wait cat-file: {e}")))?;
+    let cat_status = cat.0.wait().map_err(|e| BridgeError::general(format!("wait cat-file: {e}")))?;
     if !cat_status.success() {
         return Err(BridgeError::general("git cat-file --batch failed during migrate"));
     }
@@ -371,10 +394,11 @@ pub fn cmd_migrate(
         let entries = parse_raw_tree(&raw_trees[&oid], pair.src.fmt())?;
         let mut seen_children: FxHashSet<usize> = FxHashSet::default();
         for e in &entries {
-            if e.mode == 0o160000 {
+            let ftype = e.mode & 0o170000;
+            if ftype == 0o160000 {
                 return Err(fail_submodule(&e.name, e.oid));
             }
-            if e.mode == 0o040000 {
+            if ftype == 0o040000 {
                 let &ci = tree_idx.get(&e.oid).ok_or_else(|| BridgeError::general("missing reachable child subtree"))?;
                 if seen_children.insert(ci) {
                     tree_indeg[i] += 1;
@@ -398,7 +422,7 @@ pub fn cmd_migrate(
             let mut dst_raw = Vec::with_capacity(entries.len() * 48);
             let mut canon_src = Vec::with_capacity(entries.len());
             for e in entries {
-                let (doid, target) = if e.mode == 0o040000 {
+                let (doid, target) = if (e.mode & 0o170000) == 0o040000 {
                     let &(d, sb3, _) = tree_map.get(&e.oid).ok_or_else(|| BridgeError::general("missing child tree"))?;
                     (d, CanonicalTreeTargetOid::Tree(sb3))
                 } else {
@@ -417,7 +441,7 @@ pub fn cmd_migrate(
             let dst_parsed = parse_raw_tree(&dst_raw, pair.dst.fmt())?;
             let mut canon_dst = Vec::with_capacity(dst_parsed.len());
             for de in dst_parsed {
-                let target = if de.mode == 0o040000 {
+                let target = if (de.mode & 0o170000) == 0o040000 {
                     let &db3 = dst_tree_b3.get(&de.oid).ok_or_else(|| BridgeError::general("missing dst child tree b3"))?;
                     CanonicalTreeTargetOid::Tree(db3)
                 } else {
@@ -534,78 +558,112 @@ pub fn cmd_migrate(
     drop(parsed_commits);
     drop(raw_commits);
 
-    // Phase 4: Annotated tags (peeling nested tags up to `MAX_TAG_DEPTH`).
-    let mut tag_map: FxHashMap<GitOid, GitOid> = FxHashMap::default();
+    // Phase 4: Annotated tags with exact per-tag depth enforcement (`depth <= MAX_TAG_DEPTH`).
+    let mut tag_map: FxHashMap<GitOid, (GitOid, usize)> = FxHashMap::default();
     let mut parsed_tags: FxHashMap<GitOid, crate::translate::ParsedTag> = FxHashMap::default();
     for (&oid, raw) in &raw_tags {
         parsed_tags.insert(oid, parse_tag_raw(raw, pair.src.fmt())?);
     }
     let mut pending_tags: Vec<GitOid> = parsed_tags.keys().copied().collect();
-    let mut tag_rounds = 0usize;
     while !pending_tags.is_empty() {
-        tag_rounds += 1;
-        if tag_rounds > MAX_TAG_DEPTH + 1 {
-            return Err(BridgeError::general(format!("nested annotated tag depth exceeds {MAX_TAG_DEPTH}")));
-        }
+        let prev_len = pending_tags.len();
         let mut next = Vec::new();
-        let mut w = writer.lock().map_err(|_| BridgeError::general("pack writer mutex poisoned"))?;
+        let mut resolved_round: Vec<(GitOid, GitOid, usize, Vec<u8>)> = Vec::new();
         for soid in pending_tags {
             let parsed = &parsed_tags[&soid];
             let resolved_target = match parsed.target_type.as_str() {
-                "commit" => commit_map.get(&parsed.target).map(|&(d, _)| d),
-                "tree" => tree_map.get(&parsed.target).map(|&(d, _, _)| d),
-                "blob" => blob_map.get(&parsed.target).map(|&(d, _)| d),
-                "tag" => tag_map.get(&parsed.target).copied(),
+                "commit" => commit_map.get(&parsed.target).map(|&(d, _)| (d, 1usize)),
+                "tree" => tree_map.get(&parsed.target).map(|&(d, _, _)| (d, 1usize)),
+                "blob" => blob_map.get(&parsed.target).map(|&(d, _)| (d, 1usize)),
+                "tag" => tag_map.get(&parsed.target).map(|&(d, depth)| (d, depth + 1)),
                 other => return Err(BridgeError::general(format!("unsupported tag target type {other:?}"))),
             };
-            let Some(dst_target) = resolved_target else {
+            let Some((dst_target, depth)) = resolved_target else {
                 next.push(soid);
                 continue;
             };
+            if depth > MAX_TAG_DEPTH {
+                return Err(BridgeError::general(format!("nested annotated tag depth exceeds {MAX_TAG_DEPTH}")));
+            }
             let rewritten = rewrite_tag_bytes(parsed, dst_target);
             let doid = hash_git_object(pair.dst.fmt(), "tag", &rewritten);
             let enc = encode_pack_entry(OBJ_TAG, &rewritten)?;
+            resolved_round.push((soid, doid, depth, enc));
+        }
+        if resolved_round.is_empty() && next.len() == prev_len {
+            return Err(BridgeError::general("cyclic or mismatched-type annotated tag target encountered during migrate"));
+        }
+        let mut w = writer.lock().map_err(|_| BridgeError::general("pack writer mutex poisoned"))?;
+        for (soid, doid, depth, enc) in resolved_round {
             w.write_encoded(doid, &enc)?;
-            tag_map.insert(soid, doid);
+            tag_map.insert(soid, (doid, depth));
             stats.tags_migrated += 1;
         }
         pending_tags = next;
     }
 
-    // Phase 5: Crash-only pack finalization & strict `git index-pack --strict` before atomic move!
+    // Phase 5: Crash-only pack finalization, fsync & strict `git index-pack --strict` before atomic move!
     let (pack_tmp, pack_hex) = writer.into_inner().map_err(|_| BridgeError::general("pack writer poisoned"))?.finish()?;
     let idx_tmp = stage_dir.join("incoming.idx");
     pair.dst.run(&["index-pack", "--strict", "-o", &idx_tmp.to_string_lossy(), &pack_tmp.to_string_lossy()], None)?;
+    if let Ok(f) = File::open(&idx_tmp) {
+        let _ = f.sync_all();
+    }
     let final_pack = pack_dir.join(format!("pack-{pack_hex}.pack"));
     let final_idx = pack_dir.join(format!("pack-{pack_hex}.idx"));
-    if !final_pack.exists() {
-        fs::rename(&pack_tmp, &final_pack).map_err(|e| BridgeError::general(format!("publish pack: {e}")))?;
-    }
-    if !final_idx.exists() {
-        fs::rename(&idx_tmp, &final_idx).map_err(|e| BridgeError::general(format!("publish idx: {e}")))?;
-    }
+    fs::rename(&pack_tmp, &final_pack).map_err(|e| BridgeError::general(format!("publish pack: {e}")))?;
+    fs::rename(&idx_tmp, &final_idx).map_err(|e| BridgeError::general(format!("publish idx: {e}")))?;
 
-    // Phase 6: Read-back verification of every migrated destination tip from the published pack!
+    // Phase 6: Independent uncached read-back verification of every migrated destination tip!
     let mut dst_tx_ops: Vec<RefTxOp> = Vec::with_capacity(targets.len() + 1);
     let mut dst_reader = pair.dst.reader()?;
+    let mut verify_blobs = std::collections::HashMap::new();
+    let mut verify_trees = std::collections::HashMap::new();
     for (_src_ref, dst_ref, src_oid) in &targets {
-        let (dst_oid, expected_kind) = if let Some(&(d, _)) = commit_map.get(src_oid) {
-            (d, "commit")
-        } else if let Some(&d) = tag_map.get(src_oid) {
-            (d, "tag")
-        } else if let Some(&(d, _, _)) = tree_map.get(src_oid) {
-            (d, "tree")
-        } else if let Some(&(d, _)) = blob_map.get(src_oid) {
-            (d, "blob")
+        let dst_oid = if let Some(&(d, _)) = commit_map.get(src_oid) {
+            let (kind, raw) = dst_reader
+                .read_object(&d.to_hex())?
+                .ok_or_else(|| BridgeError::verification(format!("published pack missing migrated commit {} for {dst_ref}", d.to_hex())))?;
+            if kind != "commit" {
+                return Err(BridgeError::verification(format!("published pack tip {dst_ref} kind mismatch: expected commit, got {kind}")));
+            }
+            let parsed_dst = parse_commit_raw(&raw, pair.dst.fmt())?;
+            let actual_tree_b3 =
+                compute_tree_b3(pair.dst.dir(), &mut dst_reader, pair.dst.fmt(), &ctx, parsed_dst.tree, &mut verify_blobs, &mut verify_trees, None)?;
+            let src_parsed = parse_commit_raw(
+                &pair.src.reader()?.read_object(&src_oid.to_hex())?.ok_or_else(|| BridgeError::general("missing src tip"))?.1,
+                pair.src.fmt(),
+            )?;
+            let expected_tree_b3 = tree_map[&src_parsed.tree].1;
+            if actual_tree_b3 != expected_tree_b3 {
+                return Err(BridgeError::verification(format!("independent destination tip tree BLAKE3 mismatch on {dst_ref}")));
+            }
+            d
+        } else if let Some(&(d, _)) = tag_map.get(src_oid) {
+            let (kind, _) = dst_reader
+                .read_object(&d.to_hex())?
+                .ok_or_else(|| BridgeError::verification(format!("published pack missing migrated tag {} for {dst_ref}", d.to_hex())))?;
+            if kind != "tag" {
+                return Err(BridgeError::verification(format!("published pack tip {dst_ref} kind mismatch: expected tag, got {kind}")));
+            }
+            d
+        } else if let Some(&(d, expected_b3, _)) = tree_map.get(src_oid) {
+            let actual_b3 = compute_tree_b3(pair.dst.dir(), &mut dst_reader, pair.dst.fmt(), &ctx, d, &mut verify_blobs, &mut verify_trees, None)?;
+            if actual_b3 != expected_b3 {
+                return Err(BridgeError::verification(format!("independent destination tip tree BLAKE3 mismatch on {dst_ref}")));
+            }
+            d
+        } else if let Some(&(d, expected_b3)) = blob_map.get(src_oid) {
+            let (kind, raw) = dst_reader
+                .read_object(&d.to_hex())?
+                .ok_or_else(|| BridgeError::verification(format!("published pack missing migrated blob {} for {dst_ref}", d.to_hex())))?;
+            if kind != "blob" || ctx.hash_file(&raw) != expected_b3 {
+                return Err(BridgeError::verification(format!("independent destination blob BLAKE3 mismatch on {dst_ref}")));
+            }
+            d
         } else {
             return Err(BridgeError::general(format!("missing translated target for {dst_ref}")));
         };
-        let (actual_kind, _) = dst_reader
-            .read_object(&dst_oid.to_hex())?
-            .ok_or_else(|| BridgeError::verification(format!("published pack missing migrated tip {} for {dst_ref}", dst_oid.to_hex())))?;
-        if actual_kind != expected_kind {
-            return Err(BridgeError::verification(format!("published pack tip {dst_ref} kind mismatch: expected {expected_kind}, got {actual_kind}")));
-        }
         let cur_dst = pair.dst.resolve_direct_ref(dst_ref)?;
         dst_tx_ops.push(RefTxOp::Update { refname: dst_ref.clone(), expected_old: cur_dst, new_oid: dst_oid });
         stats.refs_migrated += 1;
@@ -628,8 +686,15 @@ pub fn cmd_migrate(
     save_obj_b3_entries(pair.src.dir(), pair.src.fmt(), &src_obj, all)?;
     save_obj_b3_entries(pair.dst.dir(), pair.dst.fmt(), &dst_obj, all)?;
 
+    // Publish `src`'s content-addressed `refs/bolt/index` BEFORE committing `dst`'s refs so a
+    // crash immediately after `dst` commits can NEVER leave `src` missing index entries!
     let src_idx_rows: Vec<IndexRow> = src_rev.iter().map(|&(oid, h)| IndexRow { digest: *h.as_bytes(), oid }).collect();
     let dst_idx_rows: Vec<IndexRow> = dst_rev.iter().map(|&(oid, h)| IndexRow { digest: *h.as_bytes(), oid }).collect();
+    if !src_idx_rows.is_empty() {
+        let cur_src_idx = pair.src.resolve_direct_ref(INDEX_REF)?;
+        let new_src_idx = build_index_commit(&pair.src, cur_src_idx, &src_idx_rows, all)?;
+        pair.src.update_refs_atomic(&[RefTxOp::Update { refname: INDEX_REF.to_owned(), expected_old: cur_src_idx, new_oid: new_src_idx }])?;
+    }
     if !dst_idx_rows.is_empty() {
         let cur_dst_idx = pair.dst.resolve_direct_ref(INDEX_REF)?;
         let new_dst_idx = build_index_commit(&pair.dst, cur_dst_idx, &dst_idx_rows, all)?;
@@ -637,13 +702,15 @@ pub fn cmd_migrate(
     }
     pair.dst.update_refs_atomic(&dst_tx_ops)?;
 
-    if !src_idx_rows.is_empty() {
-        let cur_src_idx = pair.src.resolve_direct_ref(INDEX_REF)?;
-        let new_src_idx = build_index_commit(&pair.src, cur_src_idx, &src_idx_rows, all)?;
-        pair.src.update_refs_atomic(&[RefTxOp::Update { refname: INDEX_REF.to_owned(), expected_old: cur_src_idx, new_oid: new_src_idx }])?;
-    }
-
     Ok(stats)
+}
+
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 struct StageGuard(PathBuf);

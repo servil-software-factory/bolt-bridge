@@ -11,7 +11,7 @@ use git_bolt::hex::to_hex;
 use git_bolt::index::{IndexQuery, IndexRow, ShardLookup, decode_shard, encode_shard, lookup_shard};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const REV_MAGIC: &[u8; 4] = b"BBRV";
 const REV_VERSION: u8 = 1;
@@ -63,9 +63,20 @@ fn decode_rev_shard_checked<'a>(raw: &'a [u8], fmt: ObjectFormat, shard: u8, lab
         return Err(BridgeError::corrupt_store(format!("{label} shard {shard:02x}: BLAKE3 checksum mismatch")));
     }
     let payload = &body[REV_HEADER_LEN..];
-    let stride = (fmt.oid_len() - 1) + 32;
+    let tail_len = fmt.oid_len() - 1;
+    let stride = tail_len + 32;
     if !payload.len().is_multiple_of(stride) {
         return Err(BridgeError::corrupt_store(format!("{label} shard {shard:02x}: payload length {} not divisible by {stride}", payload.len())));
+    }
+    let mut prev_tail: Option<&[u8]> = None;
+    for chunk in payload.chunks_exact(stride) {
+        let tail = &chunk[..tail_len];
+        if let Some(prev) = prev_tail
+            && tail <= prev
+        {
+            return Err(BridgeError::corrupt_store(format!("{label} shard {shard:02x}: non-ascending or duplicate OID row")));
+        }
+        prev_tail = Some(tail);
     }
     Ok(payload)
 }
@@ -91,36 +102,37 @@ fn binary_search_payload(payload: &[u8], oid: GitOid) -> Option<[u8; 32]> {
     None
 }
 
-/// Per-session verified shard cache avoiding repeated disk reads & full-shard BLAKE3 MAC checks
-/// when scanning wide directories.
+/// Per-session verified shard cache keyed by `(repo, subdir, fmt, shard)` so cross-store
+/// or cross-format aliasing is impossible.
 #[derive(Default)]
 pub struct ShardCache {
-    shards: HashMap<u8, Option<Vec<u8>>>,
+    shards: HashMap<(PathBuf, String, ObjectFormat, u8), Option<Vec<u8>>>,
 }
 
 impl ShardCache {
     pub fn lookup(&mut self, repo: &Path, subdir: &str, oid: GitOid) -> Result<Option<[u8; 32]>, BridgeError> {
         let shard = oid.as_bytes()[0];
-        if !self.shards.contains_key(&shard) {
+        let key = (repo.to_path_buf(), subdir.to_owned(), oid.format(), shard);
+        if !self.shards.contains_key(&key) {
             let dir = repo.join(subdir);
             refuse_symlink(&dir)?;
             let p = dir.join(format!("{shard:02x}"));
             refuse_symlink(&p)?;
             let entry = if p.exists() {
-                let raw = fs::read(&p).map_err(|e| BridgeError::general(format!("read {}: {e}", p.display())))?;
+                let raw = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
                 let payload = decode_rev_shard_checked(&raw, oid.format(), shard, subdir)?;
                 Some(payload.to_vec())
             } else {
                 None
             };
-            self.shards.insert(shard, entry);
+            self.shards.insert(key.clone(), entry);
         }
-        Ok(self.shards[&shard].as_deref().and_then(|payload| binary_search_payload(payload, oid)))
+        Ok(self.shards[&key].as_deref().and_then(|payload| binary_search_payload(payload, oid)))
     }
 }
 
-/// Crash-only sharded KV persistence: writes all updated shards atomically via sibling temp+rename
-/// FIRST, and only deletes obsolete shards afterward when `rebuild == true` (never `remove_dir_all`).
+/// Crash-only sharded KV persistence: decodes, conflict-checks, and encodes ALL dirty shards
+/// in memory first before writing any shard atomically via sibling temp+rename.
 fn save_sharded_kv(repo: &Path, subdir: &str, fmt: ObjectFormat, entries: &[(GitOid, [u8; 32])], rebuild: bool) -> Result<(), BridgeError> {
     let dir = repo.join(subdir);
     refuse_symlink(&dir)?;
@@ -137,12 +149,13 @@ fn save_sharded_kv(repo: &Path, subdir: &str, fmt: ObjectFormat, entries: &[(Git
         by_shard.entry(b[0]).or_default().push((b[1..].to_vec(), val));
     }
 
+    let mut ready_writes: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(by_shard.len());
     for (&shard, added) in &by_shard {
         let p = dir.join(format!("{shard:02x}"));
         refuse_symlink(&p)?;
         let mut merged = added.clone();
         if !rebuild && p.exists() {
-            let prev = fs::read(&p).map_err(|e| BridgeError::general(format!("read {}: {e}", p.display())))?;
+            let prev = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
             let payload = decode_rev_shard_checked(&prev, fmt, shard, subdir)?;
             for chunk in payload.chunks_exact(stride) {
                 let mut d = [0u8; 32];
@@ -167,8 +180,11 @@ fn save_sharded_kv(repo: &Path, subdir: &str, fmt: ObjectFormat, entries: &[(Git
             }
             deduped.push(row);
         }
-        let encoded = encode_rev_shard(fmt, shard, &deduped);
-        atomic_write_bytes(&p, &encoded)?;
+        ready_writes.push((p, encode_rev_shard(fmt, shard, &deduped)));
+    }
+
+    for (p, encoded) in &ready_writes {
+        atomic_write_bytes(p, encoded)?;
     }
 
     if rebuild {
@@ -190,6 +206,7 @@ pub fn save_rev_map_entries(repo: &Path, fmt: ObjectFormat, entries: &[(GitOid, 
     save_sharded_kv(repo, "bolt-rev", fmt, &raw, rebuild)
 }
 
+#[cfg(test)]
 pub fn lookup_rev_h3(repo: &Path, oid: GitOid) -> Result<Option<H3Digest>, BridgeError> {
     let mut cache = ShardCache::default();
     Ok(cache.lookup(repo, "bolt-rev", oid)?.map(h3_from_bytes))
@@ -213,7 +230,7 @@ pub fn count_rev_entries(repo: &Path, subdir: &str, fmt: ObjectFormat) -> Result
         if !p.exists() {
             continue;
         }
-        let raw = fs::read(&p).map_err(|e| BridgeError::general(format!("read {}: {e}", p.display())))?;
+        let raw = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
         let payload = decode_rev_shard_checked(&raw, fmt, shard, subdir)?;
         shards += 1;
         rows += payload.len() / stride;
@@ -254,7 +271,7 @@ pub fn build_index_commit(repo: &Repo, existing_idx: Option<GitOid>, new_rows: &
             }
             let Some(tab) = rec.iter().position(|&b| b == b'\t') else { continue };
             let name = &rec[tab + 1..];
-            if name.len() != 2 {
+            if name.len() != 2 || !name.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 continue;
             }
             let Ok(name_s) = std::str::from_utf8(name) else { continue };
@@ -298,7 +315,12 @@ pub fn build_index_commit(repo: &Repo, existing_idx: Option<GitOid>, new_rows: &
 
     if !written_shards.is_empty() {
         let out = repo.run(&["hash-object", "-w", "--no-filters", "--stdin-paths"], Some(&paths_in))?;
-        for (sb, line) in written_shards.into_iter().zip(String::from_utf8_lossy(&out).lines()) {
+        let out_str = String::from_utf8_lossy(&out);
+        let lines: Vec<&str> = out_str.lines().collect();
+        if lines.len() != written_shards.len() {
+            return Err(BridgeError::general(format!("hash-object returned {} OIDs for {} index shards", lines.len(), written_shards.len())));
+        }
+        for (sb, line) in written_shards.into_iter().zip(lines) {
             shards.insert(sb, GitOid::from_hex(line.trim(), fmt).map_err(BridgeError::general)?);
         }
     }

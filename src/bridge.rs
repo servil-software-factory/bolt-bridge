@@ -2,13 +2,13 @@
 //! `post-receive`), `init-pair`, `sync`, independent uncached `verify`, and `status`.
 
 use crate::error::BridgeError;
-use crate::git::{BatchMktree, BatchReader, RefTxOp, Repo, RepoPair, acquire_lock, atomic_write_bytes};
-use crate::store::{
-    ShardCache, build_index_commit, count_rev_entries, h3_from_bytes, lookup_index_h3, lookup_rev_h3, save_obj_b3_entries, save_rev_map_entries,
+use crate::git::{
+    BatchMktree, BatchReader, RefTxOp, Repo, RepoPair, acquire_lock, atomic_write_executable, is_reserved_bridge_ref, strip_windows_verbatim_prefix,
 };
+use crate::store::{ShardCache, build_index_commit, count_rev_entries, h3_from_bytes, lookup_index_h3, save_obj_b3_entries, save_rev_map_entries};
 use crate::translate::{
-    MAX_TAG_DEPTH, VerifiedCommit, compute_tree_b3, fail_submodule, mk_canon_entry, parse_commit_raw, parse_raw_tree, parse_tag_raw, rewrite_commit_bytes,
-    rewrite_tag_bytes,
+    MAX_TAG_DEPTH, MAX_TREE_DEPTH, VerifiedCommit, compute_tree_b3, fail_submodule, mk_canon_entry, parse_commit_raw, parse_raw_tree, parse_tag_raw,
+    rewrite_commit_bytes, rewrite_tag_bytes,
 };
 use git_bolt::base32::to_crockford_32;
 use git_bolt::canonical::{B3Digest, CanonicalTreeTargetOid, ContextKeys, H3Digest, encode_canonical_tree_oid, sanitize_for_tty};
@@ -153,6 +153,20 @@ impl BridgeSession {
         let Some(peer_oid) = lookup_index_h3(&mut self.dst_reader, self.pair.dst.fmt(), idx_oid, h3)? else {
             return Ok(None);
         };
+        // Cross-verify the index hint against dst's checksummed `bolt-rev` (or independent H3)
+        // so a poisoned or stale `refs/bolt/index` can never redirect commits!
+        let peer_h3_ok = if let Some(dst_h3) = self.dst_rev_cache.lookup(self.pair.dst.dir(), "bolt-rev", peer_oid)? {
+            dst_h3 == h3_bytes
+        } else {
+            compute_commit_h3(&self.pair.dst, peer_oid)? == h3
+        };
+        if !peer_h3_ok {
+            return Err(BridgeError::verification(format!(
+                "refs/bolt/index entry for b3:{} points to mismatched peer commit {}",
+                h3.to_crockford(),
+                peer_oid.to_hex()
+            )));
+        }
         self.commit_map.insert(src_oid, (peer_oid, h3));
         Ok(Some((peer_oid, h3)))
     }
@@ -285,19 +299,28 @@ impl BridgeSession {
         if kind != "blob" {
             return Err(BridgeError::general(format!("expected blob {}, got {kind}", src_oid.to_hex())));
         }
-        let dst_hex = String::from_utf8_lossy(&self.pair.dst.run(&["hash-object", "-w", "--stdin"], Some(&raw))?).trim().to_owned();
+        let dst_hex = String::from_utf8_lossy(&self.pair.dst.run(&["hash-object", "-w", "--no-filters", "--stdin"], Some(&raw))?).trim().to_owned();
         let dst_oid = GitOid::from_hex(&dst_hex, self.pair.dst.fmt()).map_err(BridgeError::general)?;
         let b3 = self.ctx.hash_file(&raw);
         self.blob_map.insert(src_oid, (dst_oid, b3));
         self.src_blob_b3.insert(src_oid, b3);
-        self.dst_blob_b3.insert(dst_oid, b3);
         self.new_src_obj.push((src_oid, b3));
-        self.new_dst_obj.push((dst_oid, b3));
+        // Do NOT seed `self.dst_blob_b3` or `self.new_dst_obj` from source bytes — let
+        // destination `compute_tree_b3` independently read back and hash the written object!
         self.stats.blobs_translated += 1;
         Ok((dst_oid, b3))
     }
 
-    fn port_tree_delta(&mut self, src_tree: GitOid, base_src_tree: Option<GitOid>, base_dst_tree: Option<GitOid>) -> Result<(GitOid, B3Digest), BridgeError> {
+    fn port_tree_delta(
+        &mut self,
+        src_tree: GitOid,
+        base_src_tree: Option<GitOid>,
+        base_dst_tree: Option<GitOid>,
+        depth: usize,
+    ) -> Result<(GitOid, B3Digest), BridgeError> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(BridgeError::general(format!("tree nesting depth exceeds {MAX_TREE_DEPTH}")));
+        }
         if let Some(&v) = self.tree_map.get(&src_tree) {
             return Ok(v);
         }
@@ -315,7 +338,6 @@ impl BridgeSession {
                 Some((&mut self.src_obj_cache, &mut self.new_src_obj)),
             )?;
             self.tree_map.insert(src_tree, (bd, b3));
-            self.new_dst_obj.push((bd, b3));
             return Ok((bd, b3));
         }
 
@@ -346,9 +368,10 @@ impl BridgeSession {
         let mut canon_entries = Vec::with_capacity(s_entries.len());
         for se in s_entries {
             let base_match = base_by_name.get(&se.name).copied();
-            if se.mode == 0o040000 {
+            let ftype = se.mode & 0o170000;
+            if ftype == 0o040000 {
                 let (doid, b3) = match base_match {
-                    Some((0o040000, bsoid, bdoid)) if bsoid == se.oid => {
+                    Some((bm, bsoid, bdoid)) if (bm & 0o170000) == 0o040000 && bsoid == se.oid => {
                         let b3 = compute_tree_b3(
                             self.pair.src.dir(),
                             &mut self.src_reader,
@@ -362,12 +385,12 @@ impl BridgeSession {
                         self.tree_map.insert(se.oid, (bdoid, b3));
                         (bdoid, b3)
                     }
-                    Some((0o040000, bsoid, bdoid)) => self.port_tree_delta(se.oid, Some(bsoid), Some(bdoid))?,
-                    _ => self.port_tree_delta(se.oid, None, None)?,
+                    Some((bm, bsoid, bdoid)) if (bm & 0o170000) == 0o040000 => self.port_tree_delta(se.oid, Some(bsoid), Some(bdoid), depth + 1)?,
+                    _ => self.port_tree_delta(se.oid, None, None, depth + 1)?,
                 };
                 canon_entries.push(mk_canon_entry(&se.mode_raw, se.name.clone(), CanonicalTreeTargetOid::Tree(b3))?);
                 dst_entries.push((se.mode, se.name, doid));
-            } else if se.mode == 0o160000 {
+            } else if ftype == 0o160000 {
                 return Err(fail_submodule(&se.name, se.oid));
             } else {
                 let (doid, b3) = match base_match {
@@ -378,11 +401,13 @@ impl BridgeSession {
                             self.src_blob_b3.insert(se.oid, d);
                             d
                         } else {
-                            let (_, braw) = self.src_reader.read_object(&se.oid.to_hex())?.ok_or_else(|| BridgeError::general("missing unchanged blob"))?;
+                            let (bkind, braw) = self.src_reader.read_object(&se.oid.to_hex())?.ok_or_else(|| BridgeError::general("missing unchanged blob"))?;
+                            if bkind != "blob" {
+                                return Err(BridgeError::general(format!("expected blob {}, got {bkind}", se.oid.to_hex())));
+                            }
                             let d = self.ctx.hash_file(&braw);
                             self.src_blob_b3.insert(se.oid, d);
                             self.new_src_obj.push((se.oid, d));
-                            self.new_dst_obj.push((bdoid, d));
                             d
                         };
                         self.blob_map.insert(se.oid, (bdoid, b3));
@@ -401,9 +426,9 @@ impl BridgeSession {
         let b3 = self.ctx.hash_dir(&canonical);
         self.tree_map.insert(src_tree, (dst_tree_oid, b3));
         self.src_tree_b3.insert(src_tree, b3);
-        self.dst_tree_b3.insert(dst_tree_oid, b3);
         self.new_src_obj.push((src_tree, b3));
-        self.new_dst_obj.push((dst_tree_oid, b3));
+        // Do NOT seed `self.dst_tree_b3` or `self.new_dst_obj` from source bytes — let
+        // destination `compute_tree_b3` independently read back and verify the written tree!
         self.stats.trees_translated += 1;
         Ok((dst_tree_oid, b3))
     }
@@ -481,7 +506,7 @@ impl BridgeSession {
                 (None, None)
             };
 
-            let (dst_tree, src_tree_b3) = self.port_tree_delta(parsed.tree, base_st, base_dt)?;
+            let (dst_tree, src_tree_b3) = self.port_tree_delta(parsed.tree, base_st, base_dt, 0)?;
             let dst_tree_b3 = compute_tree_b3(
                 self.pair.dst.dir(),
                 &mut self.dst_reader,
@@ -508,40 +533,113 @@ impl BridgeSession {
         Ok(self.commit_map[&tip_src].0)
     }
 
-    fn port_target(&mut self, src_oid: GitOid, depth: usize) -> Result<GitOid, BridgeError> {
+    fn port_target(&mut self, src_oid: GitOid, depth: usize) -> Result<(GitOid, String), BridgeError> {
         if depth > MAX_TAG_DEPTH {
             return Err(BridgeError::general(format!("nested annotated tag depth exceeds {MAX_TAG_DEPTH}")));
         }
         let (kind, raw) =
             self.src_reader.read_object(&src_oid.to_hex())?.ok_or_else(|| BridgeError::general(format!("missing object {}", src_oid.to_hex())))?;
         match kind.as_str() {
-            "commit" => self.port_commit_graph(src_oid),
-            "tree" => Ok(self.port_tree_delta(src_oid, None, None)?.0),
-            "blob" => Ok(self.port_blob(src_oid)?.0),
+            "commit" => Ok((self.port_commit_graph(src_oid)?, kind)),
+            "tree" => {
+                let (dst_tree, src_b3) = self.port_tree_delta(src_oid, None, None, 0)?;
+                let dst_b3 = compute_tree_b3(
+                    self.pair.dst.dir(),
+                    &mut self.dst_reader,
+                    self.pair.dst.fmt(),
+                    &self.ctx,
+                    dst_tree,
+                    &mut self.dst_blob_b3,
+                    &mut self.dst_tree_b3,
+                    Some((&mut self.dst_obj_cache, &mut self.new_dst_obj)),
+                )?;
+                if src_b3 != dst_b3 {
+                    return Err(BridgeError::verification(format!("canonical tree BLAKE3 mismatch on {}", src_oid.to_hex())));
+                }
+                Ok((dst_tree, kind))
+            }
+            "blob" => {
+                let (dst_blob, src_b3) = self.port_blob(src_oid)?;
+                let (dk, draw) = self
+                    .dst_reader
+                    .read_object(&dst_blob.to_hex())?
+                    .ok_or_else(|| BridgeError::verification(format!("missing written blob {}", dst_blob.to_hex())))?;
+                if dk != "blob" || self.ctx.hash_file(&draw) != src_b3 {
+                    return Err(BridgeError::verification(format!("canonical blob BLAKE3 mismatch on {}", src_oid.to_hex())));
+                }
+                Ok((dst_blob, kind))
+            }
             "tag" => {
                 let parsed = parse_tag_raw(&raw, self.pair.src.fmt())?;
-                let dst_target = self.port_target(parsed.target, depth + 1)?;
+                let (dst_target, actual_type) = self.port_target(parsed.target, depth + 1)?;
+                if actual_type != parsed.target_type {
+                    return Err(BridgeError::general(format!(
+                        "annotated tag declared type {:?} does not match actual target kind {:?}",
+                        sanitize_for_tty(&parsed.target_type),
+                        actual_type
+                    )));
+                }
                 let rewritten = rewrite_tag_bytes(&parsed, dst_target);
                 let dst_hex = String::from_utf8_lossy(&self.pair.dst.run(&["hash-object", "-t", "tag", "-w", "--stdin"], Some(&rewritten))?).trim().to_owned();
                 let dst_oid = GitOid::from_hex(&dst_hex, self.pair.dst.fmt()).map_err(BridgeError::general)?;
                 self.stats.tags_translated += 1;
-                Ok(dst_oid)
+                Ok((dst_oid, kind))
             }
             other => Err(BridgeError::general(format!("unsupported Git object type {other:?}"))),
         }
     }
 
+    fn flush_stores_and_commit_tx(self, mut tx_ops: Vec<RefTxOp>) -> Result<BridgeStats, BridgeError> {
+        if !self.new_src_rev.is_empty() {
+            save_rev_map_entries(self.pair.src.dir(), self.pair.src.fmt(), &self.new_src_rev, false)?;
+        }
+        if !self.new_dst_rev.is_empty() {
+            save_rev_map_entries(self.pair.dst.dir(), self.pair.dst.fmt(), &self.new_dst_rev, false)?;
+        }
+        if !self.new_src_obj.is_empty() {
+            save_obj_b3_entries(self.pair.src.dir(), self.pair.src.fmt(), &self.new_src_obj, false)?;
+        }
+        if !self.new_dst_obj.is_empty() {
+            save_obj_b3_entries(self.pair.dst.dir(), self.pair.dst.fmt(), &self.new_dst_obj, false)?;
+        }
+        if !self.new_dst_idx_rows.is_empty() {
+            let new_idx = build_index_commit(&self.pair.dst, self.dst_idx, &self.new_dst_idx_rows, false)?;
+            tx_ops.push(RefTxOp::Update { refname: INDEX_REF.to_owned(), expected_old: self.dst_idx, new_oid: new_idx });
+        }
+        self.pair.dst.update_refs_atomic(&tx_ops)?;
+        Ok(self.stats)
+    }
+
     fn execute_batch(mut self, updates: &[RefUpdate]) -> Result<BridgeStats, BridgeError> {
         let mut tx_ops: Vec<RefTxOp> = Vec::with_capacity(updates.len() + 1);
         for upd in updates {
-            if upd.refname == INDEX_REF {
-                continue;
+            if is_reserved_bridge_ref(&upd.refname) {
+                return Err(BridgeError::general(format!("refusing client push to reserved namespace {:?}", sanitize_for_tty(&upd.refname))));
             }
             self.pair.src.validate_refname(&upd.refname)?;
+            // Verify the client-supplied `old_oid` matches the ACTUAL source ref under lock
+            // so forged client `old` values cannot advance the peer before local rejection!
+            let actual_src = self.pair.src.resolve_direct_ref(&upd.refname)?;
+            if actual_src != upd.old_oid {
+                return Err(BridgeError::conflict(format!(
+                    "stale or mismatched source old_oid on {:?}: source is at {:?}, push declared {:?}",
+                    sanitize_for_tty(&upd.refname),
+                    actual_src.map(|o| o.to_hex()),
+                    upd.old_oid.map(|o| o.to_hex())
+                )));
+            }
             let current_dst = self.pair.dst.resolve_direct_ref(&upd.refname)?;
-            let expected_old_dst = match upd.old_oid {
-                None => None,
-                Some(old_s) => self.resolve_expected_peer_oid(old_s, current_dst)?,
+            let expected_old_dst = match (upd.old_oid, current_dst) {
+                (None, None) => None,
+                (None, Some(_)) | (Some(_), None) => {
+                    return Err(BridgeError::conflict(format!(
+                        "concurrent push / non-fast-forward on {:?}: peer is at {:?}, source old_oid was {:?} (pull & rebase/merge first)",
+                        sanitize_for_tty(&upd.refname),
+                        current_dst.map(|o| o.to_hex()),
+                        upd.old_oid.map(|o| o.to_hex())
+                    )));
+                }
+                (Some(old_s), Some(cd)) => self.resolve_expected_peer_oid(old_s, Some(cd))?,
             };
             if current_dst != expected_old_dst {
                 return Err(BridgeError::conflict(format!(
@@ -559,33 +657,37 @@ impl BridgeSession {
                     }
                 }
                 Some(new_s) => {
-                    let new_d = self.port_target(new_s, 0)?;
+                    let (new_d, _) = self.port_target(new_s, 0)?;
                     tx_ops.push(RefTxOp::Update { refname: upd.refname.clone(), expected_old: expected_old_dst, new_oid: new_d });
                     self.stats.refs_updated += 1;
                 }
             }
         }
-
-        if !self.new_src_rev.is_empty() {
-            save_rev_map_entries(self.pair.src.dir(), self.pair.src.fmt(), &self.new_src_rev, false)?;
-        }
-        if !self.new_dst_rev.is_empty() {
-            save_rev_map_entries(self.pair.dst.dir(), self.pair.dst.fmt(), &self.new_dst_rev, false)?;
-        }
-        if !self.new_src_obj.is_empty() {
-            save_obj_b3_entries(self.pair.src.dir(), self.pair.src.fmt(), &self.new_src_obj, false)?;
-        }
-        if !self.new_dst_obj.is_empty() {
-            save_obj_b3_entries(self.pair.dst.dir(), self.pair.dst.fmt(), &self.new_dst_obj, false)?;
-        }
-        if !self.new_dst_idx_rows.is_empty() {
-            let new_idx = build_index_commit(&self.pair.dst, self.dst_idx, &self.new_dst_idx_rows, false)?;
-            tx_ops.push(RefTxOp::Update { refname: INDEX_REF.to_owned(), expected_old: self.dst_idx, new_oid: new_idx });
-        }
-
-        self.pair.dst.update_refs_atomic(&tx_ops)?;
-        Ok(self.stats)
+        self.flush_stores_and_commit_tx(tx_ops)
     }
+
+    fn execute_sync_ops(mut self, ops: &[SyncOp]) -> Result<BridgeStats, BridgeError> {
+        let mut tx_ops: Vec<RefTxOp> = Vec::with_capacity(ops.len() + 1);
+        for op in ops {
+            match op {
+                SyncOp::Update { refname, expected_dst, new_src } => {
+                    let (new_d, _) = self.port_target(*new_src, 0)?;
+                    tx_ops.push(RefTxOp::Update { refname: refname.clone(), expected_old: *expected_dst, new_oid: new_d });
+                    self.stats.refs_updated += 1;
+                }
+                SyncOp::Delete { refname, expected_dst } => {
+                    tx_ops.push(RefTxOp::Delete { refname: refname.clone(), expected_old: *expected_dst });
+                    self.stats.refs_deleted += 1;
+                }
+            }
+        }
+        self.flush_stores_and_commit_tx(tx_ops)
+    }
+}
+
+enum SyncOp {
+    Update { refname: String, expected_dst: Option<GitOid>, new_src: GitOid },
+    Delete { refname: String, expected_dst: GitOid },
 }
 
 pub fn cmd_pre_receive(real_git: &Path, src_dir: &Path, peer_dir: &Path, lock_path: Option<&Path>, stdin_text: &str) -> Result<BridgeStats, BridgeError> {
@@ -722,12 +824,7 @@ pub fn cmd_init_pair(
                     return Err(BridgeError::general(format!("refusing to overwrite existing foreign hook {} (re-run with --force to replace)", p.display())));
                 }
             }
-            atomic_write_bytes(&p, body.as_bytes())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).map_err(|e| BridgeError::general(format!("chmod +x {}: {e}", p.display())))?;
-            }
+            atomic_write_executable(&p, body.as_bytes())?;
         }
     }
     Ok((pair.sha1().dir().to_path_buf(), pair.sha256().dir().to_path_buf()))
@@ -735,13 +832,14 @@ pub fn cmd_init_pair(
 
 fn normalize_hook_path(p: &Path) -> String {
     let s = p.display().to_string();
+    let stripped = strip_windows_verbatim_prefix(&s);
     #[cfg(windows)]
     {
-        s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/")
+        stripped.replace('\\', "/")
     }
     #[cfg(not(windows))]
     {
-        s
+        stripped.into_owned()
     }
 }
 
@@ -761,6 +859,12 @@ pub fn cmd_sync(
     if all && !refs.is_empty() {
         return Err(BridgeError::general("--all and --ref are mutually exclusive"));
     }
+    if !all && refs.is_empty() {
+        return Err(BridgeError::general("sync requires --all or at least one --ref <refname>"));
+    }
+    if prune && !all {
+        return Err(BridgeError::general("--prune requires --all"));
+    }
     let pair = RepoPair::open(real_git, src_dir, dst_dir)?;
     let lock_file = lock_path.map(Path::to_path_buf).unwrap_or_else(|| pair.default_lock_path());
     let _guard = acquire_lock(&lock_file)?;
@@ -770,65 +874,47 @@ pub fn cmd_sync(
     } else {
         let mut m = BTreeMap::new();
         for r in refs {
-            pair.src.validate_refname(r)?;
-            if let Some(o) = pair.src.resolve_direct_ref(r)? {
-                m.insert(r.clone(), o);
+            if is_reserved_bridge_ref(r) {
+                return Err(BridgeError::general(format!("refusing to sync reserved ref {:?}", sanitize_for_tty(r))));
             }
+            pair.src.validate_refname(r)?;
+            let o = pair.src.resolve_direct_ref(r)?.ok_or_else(|| BridgeError::general(format!("source ref not found: {}", sanitize_for_tty(r))))?;
+            m.insert(r.clone(), o);
         }
         m
     };
-    let dst_refs = pair.dst.list_refs(&["refs/heads", "refs/tags"])?;
 
     let mut session = BridgeSession::open(pair.clone())?;
-    let mut updates = Vec::new();
+    let mut ops = Vec::new();
+    let mut local_idx_updates = Vec::new();
+    let dst_refs = if all { pair.dst.list_refs(&["refs/heads", "refs/tags"])? } else { BTreeMap::new() };
+
     for (refname, src_oid) in &src_refs {
-        if refname == INDEX_REF {
+        if is_reserved_bridge_ref(refname) {
             continue;
         }
-        let cur_dst = dst_refs.get(refname).copied();
+        let cur_dst = if all { dst_refs.get(refname).copied() } else { pair.dst.resolve_direct_ref(refname)? };
         if let Some(cd) = cur_dst
             && session.resolve_expected_peer_oid(*src_oid, Some(cd))? == Some(cd)
         {
             continue;
         }
-        let old_src = match cur_dst {
-            None => None,
-            Some(cd) => {
-                let mut found = None;
-                if let Some(h3) = lookup_rev_h3(pair.dst.dir(), cd)?
-                    && let Some(src_idx) = pair.src.resolve_direct_ref(INDEX_REF)?
-                    && let Some(so) = lookup_index_h3(&mut session.src_reader, pair.src.fmt(), src_idx, h3)?
-                {
-                    found = Some(so);
-                }
-                if found.is_none() {
-                    return Err(BridgeError::conflict(format!(
-                        "cannot map existing peer ref {:?} ({}) back to source repository (run `bolt-bridge migrate` to bootstrap)",
-                        sanitize_for_tty(refname),
-                        cd.to_hex()
-                    )));
-                }
-                found
-            }
-        };
-        updates.push(RefUpdate { old_oid: old_src, new_oid: Some(*src_oid), refname: refname.clone() });
+        ops.push(SyncOp::Update { refname: refname.clone(), expected_dst: cur_dst, new_src: *src_oid });
+        local_idx_updates.push(RefUpdate { old_oid: None, new_oid: Some(*src_oid), refname: refname.clone() });
     }
     if prune && all {
         for (refname, cd) in &dst_refs {
-            if refname == INDEX_REF || src_refs.contains_key(refname) {
+            if is_reserved_bridge_ref(refname) || src_refs.contains_key(refname) {
                 continue;
             }
-            let Some(h3) = lookup_rev_h3(pair.dst.dir(), *cd)? else { continue };
-            let Some(src_idx) = pair.src.resolve_direct_ref(INDEX_REF)? else { continue };
-            let Some(old_src) = lookup_index_h3(&mut session.src_reader, pair.src.fmt(), src_idx, h3)? else { continue };
-            updates.push(RefUpdate { old_oid: Some(old_src), new_oid: None, refname: refname.clone() });
+            ops.push(SyncOp::Delete { refname: refname.clone(), expected_dst: *cd });
         }
     }
-    if updates.is_empty() {
+    if ops.is_empty() {
         return Ok(BridgeStats::default());
     }
-    let stats = session.execute_batch(&updates)?;
-    let _ = update_local_index_for_updates(&pair.src, &updates)?;
+    let stats = session.execute_sync_ops(&ops)?;
+    let _ = update_local_index_for_updates(&pair.src, &local_idx_updates)?;
     Ok(stats)
 }
 

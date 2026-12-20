@@ -22,6 +22,39 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+
+def scrub_git_env(base: dict) -> dict:
+    env = dict(base)
+    for k in list(env):
+        if k.startswith("GIT_"):
+            del env[k]
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_GLOBAL"] = "NUL" if os.name == "nt" else "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
+def resolve_executable(val: str) -> str:
+    found = shutil.which(val)
+    if found:
+        return str(Path(found).resolve())
+    p = Path(val)
+    if p.is_file():
+        return str(p.resolve())
+    raise FileNotFoundError(f"executable not found: {val}")
+
+
+def sanitize_url(url: str) -> str:
+    if "://" not in url:
+        return url
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port else host
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
 
 
 def run(cmd, cwd=None, env=None, check=True):
@@ -81,6 +114,8 @@ def run_canary(exe: str, base_env: dict) -> dict:
         run(["git", "commit", "-q", "-m", "stale sha256"], c2, env)
         conflict = run(["git", "push", "origin", "main"], c2, env, check=False)
         cas_rejected = conflict.returncode != 0
+        if not cas_rejected:
+            raise RuntimeError("canary stale push unexpectedly succeeded!")
 
         # Rebase onto pulled tip and push SHA-256 -> SHA-1!
         run(["git", "fetch", "-q", "origin"], c2, env)
@@ -116,8 +151,14 @@ def main() -> int:
     ap.add_argument("--repo-url", default="")
     args = ap.parse_args()
 
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    env = scrub_git_env(os.environ)
+    bolt_bridge_bin = resolve_executable(args.bolt_bridge)
+    git_bolt_bin = resolve_executable(args.git_bolt) if args.git_bolt else ""
+    if args.repo_url and not args.repo_url.startswith(("https://", "http://")):
+        raise ValueError(f"--repo-url must use http:// or https://, got {args.repo_url!r}")
+    if ":" in args.branch or args.branch.startswith("-"):
+        raise ValueError(f"invalid --branch {args.branch!r}")
+    pub_upstream = sanitize_url(args.upstream)
 
     sha1 = Path(args.sha1).resolve()
     sha256 = Path(args.sha256).resolve()
@@ -135,21 +176,23 @@ def main() -> int:
 
     prev_tip = run(["git", "--git-dir", str(sha1), "rev-parse", "--verify", ref], env=env, check=False).stdout.strip()
     t_fetch0 = time.perf_counter()
-    run(["git", "--git-dir", str(sha1), "fetch", "--no-tags", "--force", args.upstream, f"+{ref}:{ref}"], env=env)
+    run(["git", "--git-dir", str(sha1), "fetch", "--no-tags", "--force", "--", args.upstream, f"+{ref}:{ref}"], env=env)
     fetch_s = time.perf_counter() - t_fetch0
     new_tip = run(["git", "--git-dir", str(sha1), "rev-parse", ref], env=env).stdout.strip()
 
     t_sync0 = time.perf_counter()
     if cold or not (sha256 / "bolt-rev").exists():
-        run([args.bolt_bridge, "migrate", str(sha1), str(sha256), "--ref", ref], env=env)
+        run([bolt_bridge_bin, "migrate", str(sha1), str(sha256), "--ref", ref], env=env)
+        # Delta-compress the cold Packfile v2 once so Actions caches & native SHA-256 bundles stay ~15x smaller!
+        run(["git", "--git-dir", str(sha256), "repack", "-a", "-d", "-q"], env=env)
         mode = "migrate"
     else:
-        run([args.bolt_bridge, "sync", str(sha1), str(sha256), "--ref", ref], env=env)
+        run([bolt_bridge_bin, "sync", str(sha1), str(sha256), "--ref", ref], env=env)
         mode = "sync"
     sync_s = time.perf_counter() - t_sync0
 
     t_ver0 = time.perf_counter()
-    run([args.bolt_bridge, "verify", str(sha1), str(sha256)], env=env)
+    run([bolt_bridge_bin, "verify", str(sha1), str(sha256)], env=env)
     verify_s = time.perf_counter() - t_ver0
 
     sha256_tip = run(["git", "--git-dir", str(sha256), "rev-parse", ref], env=env).stdout.strip()
@@ -162,12 +205,12 @@ def main() -> int:
         new_commits = commit_count
 
     b3_tip = ""
-    if args.git_bolt and Path(args.git_bolt).is_file():
-        p = run([args.git_bolt, "id", ref], cwd=sha256, env=env, check=False)
+    if git_bolt_bin:
+        p = run([git_bolt_bin, "id", ref], cwd=sha256, env=env, check=False)
         if p.returncode == 0:
             b3_tip = p.stdout.strip().splitlines()[0].strip()
 
-    canary = run_canary(args.bolt_bridge, env)
+    canary = run_canary(bolt_bridge_bin, env)
 
     bundle_info = None
     if args.bundle_out:
@@ -181,7 +224,7 @@ def main() -> int:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     metrics = {
         "name": args.name,
-        "upstream": args.upstream,
+        "upstream": pub_upstream,
         "branch": args.branch,
         "updated_utc": now,
         "mode": mode,
@@ -213,7 +256,7 @@ def main() -> int:
         f"Continuously synced SHA-1 ↔ native SHA-256 Git mirror verified by canonical 256-bit BLAKE3 ([`git-bolt`](https://github.com/servil-software-factory/git-bolt) + [`bolt-bridge`](https://github.com/servil-software-factory/bolt-bridge)).\n\n"
         f"| Metric | Value |\n|---|---|\n"
         f"| Updated (UTC) | `{now}` |\n"
-        f"| Upstream | `{args.upstream}` (`{args.branch}`) |\n"
+        f"| Upstream | `{pub_upstream}` (`{args.branch}`) |\n"
         f"| Total Commits Bridged | **{commit_count:,}** (+{new_commits} this run via `{mode}`) |\n"
         f"| SHA-1 Tip | `{new_tip}` |\n"
         f"| Native SHA-256 Tip | `{sha256_tip}` |\n"
@@ -245,7 +288,7 @@ a{{color:#2563eb;text-decoration:none}}a:hover{{text-decoration:underline}}
   <p><span class="badge">100% CANONICAL BLAKE3 PARITY VERIFIED</span> &nbsp; Updated <code>{esc(now)}</code></p>
   {repo_link}<a href="https://github.com/servil-software-factory/bolt-bridge">bolt-bridge</a> · <a href="https://github.com/servil-software-factory/git-bolt">git-bolt 5.0</a> · <a href="metrics.json">metrics.json</a></p>
   <table>
-    <tr><th>Upstream Repository</th><td><code>{esc(args.upstream)}</code> (branch <code>{esc(args.branch)}</code>)</td></tr>
+    <tr><th>Upstream Repository</th><td><code>{esc(pub_upstream)}</code> (branch <code>{esc(args.branch)}</code>)</td></tr>
     <tr><th>Total Commits Bridged</th><td><strong>{commit_count:,}</strong> (+{new_commits} this run via <code>{esc(mode)}</code> in {sync_s:.2f}s)</td></tr>
     <tr><th>SHA-1 Commit Tip</th><td><code>{esc(new_tip)}</code></td></tr>
     <tr><th>Native SHA-256 Commit Tip</th><td><code>{esc(sha256_tip)}</code></td></tr>

@@ -49,8 +49,8 @@ CONTROLS = [
     (
         "tag_foreign_signature_stripped",
         "src/translate.rs",
-        "        if let Some(pos) = body.windows(marker.len()).position(|w| w == *marker) {",
-        "        if false && body.windows(marker.len()).position(|w| w == *marker).is_some() { let pos = 0usize;",
+        "        if let Some(pos) = cut {\n            return body[..pos].to_vec();\n        }",
+        "        if false && cut.is_some() {\n            return body[..0].to_vec();\n        }",
         ("tags_and_submodules", "annotated_lightweight_nested_and_signed_tags_bridge_bidirectionally"),
     ),
     (
@@ -70,15 +70,15 @@ CONTROLS = [
     (
         "submodule_fails_closed_in_live_push",
         "src/bridge.rs",
-        "            } else if se.mode == 0o160000 {\n                return Err(fail_submodule(&se.name, se.oid));",
-        "            } else if se.mode == 0o160000 {\n                let fake = GitOid::from_bytes(&vec![0u8; self.pair.dst.fmt().oid_len()], self.pair.dst.fmt()).unwrap();\n                dst_entries.push((0o100644, se.name.clone(), fake));\n                canon_entries.push(mk_canon_entry(b\"100644\", se.name, CanonicalTreeTargetOid::Blob([0u8; 32]))?);",
+        "            } else if ftype == 0o160000 {\n                return Err(fail_submodule(&se.name, se.oid));",
+        "            } else if ftype == 0o160000 {\n                let fake = GitOid::from_bytes(&vec![0u8; self.pair.dst.fmt().oid_len()], self.pair.dst.fmt()).unwrap();\n                dst_entries.push((0o100644, se.name.clone(), fake));\n                canon_entries.push(mk_canon_entry(b\"100644\", se.name, CanonicalTreeTargetOid::Blob([0u8; 32]))?);",
         ("tags_and_submodules", "submodule_gitlink_fails_closed_in_both_migrate_and_live_push"),
     ),
     (
         "submodule_fails_closed_in_migrate",
         "src/migrate.rs",
-        "            if e.mode == 0o160000 {\n                return Err(fail_submodule(&e.name, e.oid));\n            }",
-        "            if false && e.mode == 0o160000 {\n                return Err(fail_submodule(&e.name, e.oid));\n            }",
+        "            if ftype == 0o160000 {\n                return Err(fail_submodule(&e.name, e.oid));\n            }",
+        "            if false && ftype == 0o160000 {\n                return Err(fail_submodule(&e.name, e.oid));\n            }",
         ("tags_and_submodules", "submodule_gitlink_fails_closed_in_both_migrate_and_live_push"),
     ),
     (
@@ -108,6 +108,34 @@ CONTROLS = [
         '                if !prev.contains("# managed by bolt-bridge") {',
         '                if false && !prev.contains("# managed by bolt-bridge") {',
         ("migrate_and_sync", "init_pair_refuses_foreign_hook_without_force_and_sync_prune_plus_post_receive_crash_resilience"),
+    ),
+    (
+        "reserved_refs_bolt_push_rejected",
+        "src/bridge.rs",
+        '            if is_reserved_bridge_ref(&upd.refname) {\n                return Err(BridgeError::general(format!("refusing client push to reserved namespace {:?}", sanitize_for_tty(&upd.refname))));\n            }',
+        "            if is_reserved_bridge_ref(&upd.refname) {\n                continue;\n            }",
+        ("audit_regressions", "rejects_client_push_to_refs_bolt_index_and_refs_replace"),
+    ),
+    (
+        "index_lookup_cross_verified_against_bolt_rev",
+        "src/bridge.rs",
+        "        if !peer_h3_ok {",
+        "        if false && !peer_h3_ok {",
+        ("audit_regressions", "rejects_poisoned_refs_bolt_index_via_bolt_rev_cross_check"),
+    ),
+    (
+        "positional_duplicate_tag_object_header_rejected",
+        "src/translate.rs",
+        '        if matches!(k.as_str(), "object" | "type" | "tag") {',
+        '        if false && matches!(k.as_str(), "object" | "type" | "tag") {',
+        ("audit_regressions", "rejects_duplicate_or_out_of_position_tag_and_commit_headers"),
+    ),
+    (
+        "some_none_cas_mismatch_rejected",
+        "src/bridge.rs",
+        "                (None, Some(_)) | (Some(_), None) => {",
+        "                (Some(_), None) => None,\n                (None, Some(_)) => {",
+        ("audit_regressions", "rejects_forged_client_old_oid_and_some_none_cas_bypass"),
     ),
 ]
 

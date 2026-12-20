@@ -27,7 +27,7 @@ Every bridged ref update MUST satisfy four invariants:
 ## 3. Storage & Interoperability Formats
 
 ### 3.1 `refs/bolt/index` (`GBIX` v2)
-Both repositories publish and incrementally update `refs/bolt/index` using `git-bolt 5.0`'s normative `GBIX` v2 binary shard format (`51 B`/row SHA-1, `63 B`/row SHA-256, deterministic `0 +0000` orphan commit with message `git-bolt index v2\n`), verified bit-for-bit compatible with `git bolt index lookup` and `git bolt index fetch`. Direct updates to `refs/bolt/index` are ignored by `pre-receive`.
+Both repositories publish and incrementally update `refs/bolt/index` using `git-bolt 5.0`'s normative `GBIX` v2 binary shard format (`51 B`/row SHA-1, `63 B`/row SHA-256, deterministic `0 +0000` orphan commit with message `git-bolt index v2\n`), verified bit-for-bit compatible with `git bolt index lookup` and `git bolt index fetch`. Direct client pushes to `refs/bolt/*` or `refs/replace/*` (case-insensitive) are **rejected** by `pre-receive` and `migrate`; internal `bolt-bridge` updates advance `refs/bolt/index` directly via atomic `git update-ref` transactions and cross-verify every lookup against checksummed `bolt-rev/` shards.
 
 ### 3.2 Checksummed Local Reverse Shards (`bolt-rev/<00..ff>`, `bolt-obj-b3/<00..ff>`)
 Each 256-way sharded local reverse lookup file (`GitOid -> 32-byte BLAKE3 digest`, sharded by `oid[0]`) uses the `BBRV` v1 binary layout:

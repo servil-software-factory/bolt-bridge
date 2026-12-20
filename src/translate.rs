@@ -12,10 +12,11 @@ use git_bolt::canonical::{
     sanitize_for_tty,
 };
 use git_bolt::git::{GitOid, ObjectFormat};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const MAX_TAG_DEPTH: usize = 16;
+pub const MAX_TREE_DEPTH: usize = 4096;
 
 /// Unforgeable witness that `src` and `dst` commits have been verified to produce the exact
 /// same canonical 256-bit BLAKE3 H3 tree and commit digest across formats.
@@ -89,7 +90,10 @@ pub fn parse_raw_tree(raw: &[u8], fmt: ObjectFormat) -> Result<Vec<RawTreeEntry>
     while i < raw.len() {
         let sp = raw[i..].iter().position(|&b| b == b' ').ok_or_else(|| BridgeError::general("malformed tree mode"))? + i;
         let mode_raw = raw[i..sp].to_vec();
-        let mode_s = std::str::from_utf8(&mode_raw).map_err(|_| BridgeError::general("non-utf8 tree mode"))?;
+        if mode_raw.is_empty() || !mode_raw.iter().all(|b| matches!(b, b'0'..=b'7')) {
+            return Err(BridgeError::general(format!("bad octal mode {:?}", sanitize_for_tty(&String::from_utf8_lossy(&mode_raw)))));
+        }
+        let mode_s = std::str::from_utf8(&mode_raw).expect("octal digits are ASCII");
         let mode = u32::from_str_radix(mode_s, 8).map_err(|_| BridgeError::general(format!("bad octal mode {:?}", sanitize_for_tty(mode_s))))?;
         let nul = raw[sp + 1..].iter().position(|&b| b == 0).ok_or_else(|| BridgeError::general("malformed tree entry name"))? + sp + 1;
         let name = raw[sp + 1..nul].to_vec();
@@ -125,6 +129,7 @@ pub fn parse_commit_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedCommit, B
     let sep = raw.windows(2).position(|w| w == b"\n\n");
     let (hdr_block, body) = match sep {
         Some(pos) => (&raw[..pos], raw[pos..].to_vec()),
+        None if raw.ends_with(b"\n") => (&raw[..raw.len() - 1], b"\n".to_vec()),
         None => (raw, Vec::new()),
     };
     let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
@@ -142,18 +147,30 @@ pub fn parse_commit_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedCommit, B
             headers.push((k, line[sp + 1..].to_vec()));
         }
     }
-    let mut tree = None;
+    let (first_k, first_v) = headers.first().ok_or_else(|| BridgeError::general("commit missing tree header"))?;
+    if first_k != "tree" {
+        return Err(BridgeError::general("commit must begin with tree header"));
+    }
+    let tree_s = std::str::from_utf8(first_v).map_err(|_| BridgeError::general("non-UTF-8 commit tree header"))?;
+    let tree = GitOid::from_hex(tree_s, fmt).map_err(BridgeError::general)?;
+
     let mut parents = Vec::new();
-    for (k, v) in &headers {
+    let mut in_parents = true;
+    for (k, v) in headers.iter().skip(1) {
         if k == "tree" {
-            let s = std::str::from_utf8(v).map_err(|_| BridgeError::general("non-UTF-8 commit tree header"))?;
-            tree = Some(GitOid::from_hex(s, fmt).map_err(BridgeError::general)?);
-        } else if k == "parent" {
+            return Err(BridgeError::general("duplicate or out-of-position commit tree header"));
+        }
+        if k == "parent" {
+            if !in_parents {
+                return Err(BridgeError::general("out-of-position commit parent header"));
+            }
             let s = std::str::from_utf8(v).map_err(|_| BridgeError::general("non-UTF-8 commit parent header"))?;
             parents.push(GitOid::from_hex(s, fmt).map_err(BridgeError::general)?);
+        } else {
+            in_parents = false;
         }
     }
-    Ok(ParsedCommit { tree: tree.ok_or_else(|| BridgeError::general("commit missing tree header"))?, parents, headers, body })
+    Ok(ParsedCommit { tree, parents, headers, body })
 }
 
 pub fn rewrite_commit_bytes(
@@ -246,7 +263,7 @@ fn translate_bolt_links(
 pub struct ParsedTag {
     pub target: GitOid,
     pub target_type: String,
-    pub tag_name: String,
+    pub tag_name: Vec<u8>,
     pub headers: Vec<(String, Vec<u8>)>,
     pub body: Vec<u8>,
 }
@@ -255,6 +272,7 @@ pub fn parse_tag_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedTag, BridgeE
     let sep = raw.windows(2).position(|w| w == b"\n\n");
     let (hdr_block, body) = match sep {
         Some(pos) => (&raw[..pos], raw[pos..].to_vec()),
+        None if raw.ends_with(b"\n") => (&raw[..raw.len() - 1], b"\n".to_vec()),
         None => (raw, Vec::new()),
     };
     let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
@@ -262,39 +280,68 @@ pub fn parse_tag_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedTag, BridgeE
         if line.is_empty() {
             continue;
         }
-        let sp = line.iter().position(|&b| b == b' ').ok_or_else(|| BridgeError::general("malformed tag header"))?;
-        let k = std::str::from_utf8(&line[..sp]).map_err(|_| BridgeError::general("non-ASCII tag header key"))?.to_owned();
-        headers.push((k, line[sp + 1..].to_vec()));
-    }
-    let (mut target, mut target_type, mut tag_name) = (None, None, None);
-    for (k, v) in &headers {
-        let s = std::str::from_utf8(v).map_err(|_| BridgeError::general(format!("non-UTF-8 tag {k} header")))?;
-        match k.as_str() {
-            "object" => target = Some(GitOid::from_hex(s, fmt).map_err(BridgeError::general)?),
-            "type" => target_type = Some(s.to_owned()),
-            "tag" => tag_name = Some(s.to_owned()),
-            _ => {}
+        if line.starts_with(b" ") {
+            let last = headers.last_mut().ok_or_else(|| BridgeError::general("tag header continuation without header"))?;
+            last.1.push(b'\n');
+            last.1.extend_from_slice(line);
+        } else {
+            let sp = line.iter().position(|&b| b == b' ').ok_or_else(|| BridgeError::general("malformed tag header"))?;
+            let k = std::str::from_utf8(&line[..sp]).map_err(|_| BridgeError::general("non-ASCII tag header key"))?.to_owned();
+            headers.push((k, line[sp + 1..].to_vec()));
         }
     }
-    Ok(ParsedTag {
-        target: target.ok_or_else(|| BridgeError::general("annotated tag missing object header"))?,
-        target_type: target_type.ok_or_else(|| BridgeError::general("annotated tag missing type header"))?,
-        tag_name: tag_name.ok_or_else(|| BridgeError::general("annotated tag missing tag header"))?,
-        headers,
-        body,
-    })
+    if headers.len() < 3 || headers[0].0 != "object" || headers[1].0 != "type" || headers[2].0 != "tag" {
+        return Err(BridgeError::general("annotated tag must begin with object, type, and tag headers in order"));
+    }
+    for (k, _) in headers.iter().skip(3) {
+        if matches!(k.as_str(), "object" | "type" | "tag") {
+            return Err(BridgeError::general(format!("duplicate or out-of-position tag {k} header")));
+        }
+    }
+    let obj_s = std::str::from_utf8(&headers[0].1).map_err(|_| BridgeError::general("non-ASCII tag object header"))?;
+    let target = GitOid::from_hex(obj_s, fmt).map_err(BridgeError::general)?;
+    let target_type = std::str::from_utf8(&headers[1].1).map_err(|_| BridgeError::general("non-ASCII tag type header"))?.to_owned();
+    let tag_name = headers[2].1.clone();
+    Ok(ParsedTag { target, target_type, tag_name, headers, body })
 }
 
 fn strip_tag_signature(body: &[u8]) -> Vec<u8> {
-    const MARKERS: &[&[u8]] =
-        &[b"\n-----BEGIN PGP SIGNATURE-----\n", b"\n-----BEGIN SSH SIGNATURE-----\n", b"\n-----BEGIN SIGNED MESSAGE-----\n", b"\n-----BEGIN PKCS7-----\n"];
-    let mut cut = body.len();
-    for marker in MARKERS {
-        if let Some(pos) = body.windows(marker.len()).position(|w| w == *marker) {
-            cut = cut.min(pos + 1);
+    const BLOCKS: &[(&[u8], &[u8])] = &[
+        (b"-----BEGIN PGP SIGNATURE-----", b"-----END PGP SIGNATURE-----"),
+        (b"-----BEGIN PGP MESSAGE-----", b"-----END PGP MESSAGE-----"),
+        (b"-----BEGIN SSH SIGNATURE-----", b"-----END SSH SIGNATURE-----"),
+        (b"-----BEGIN SIGNED MESSAGE-----", b"-----END SIGNED MESSAGE-----"),
+        (b"-----BEGIN PKCS7-----", b"-----END PKCS7-----"),
+    ];
+    let mut end = body.len();
+    while end > 0 && matches!(body[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    let trimmed = &body[..end];
+    for &(begin_marker, end_marker) in BLOCKS {
+        if !trimmed.ends_with(end_marker) {
+            continue;
+        }
+        let end_start = trimmed.len() - end_marker.len();
+        if end_start > 0 && trimmed[end_start - 1] != b'\n' {
+            continue;
+        }
+        let search_region = &trimmed[..end_start];
+        let mut cut: Option<usize> = None;
+        let mut line_start = 0usize;
+        for line in search_region.split_inclusive(|&b| b == b'\n') {
+            let line_no_eol = line.strip_suffix(b"\n").unwrap_or(line);
+            let line_no_eol = line_no_eol.strip_suffix(b"\r").unwrap_or(line_no_eol);
+            if line_no_eol == begin_marker {
+                cut = Some(line_start);
+            }
+            line_start += line.len();
+        }
+        if let Some(pos) = cut {
+            return body[..pos].to_vec();
         }
     }
-    body[..cut].to_vec()
+    body.to_vec()
 }
 
 pub fn rewrite_tag_bytes(parsed: &ParsedTag, dst_target: GitOid) -> Vec<u8> {
@@ -302,6 +349,9 @@ pub fn rewrite_tag_bytes(parsed: &ParsedTag, dst_target: GitOid) -> Vec<u8> {
     let mut out = Vec::with_capacity(clean_body.len() + 256);
     let mut first = true;
     for (k, v) in &parsed.headers {
+        if k == "gpgsig" || k == "gpgsig-sha256" {
+            continue;
+        }
         if !first {
             out.push(b'\n');
         }
@@ -324,66 +374,114 @@ pub fn mk_canon_entry(mode_raw: &[u8], name: Vec<u8>, target: CanonicalTreeTarge
     Ok(CanonicalTreeEntryOid { mode, mode_val, name, target })
 }
 
-/// Compute canonical `b3_tree` for `tree_oid` (pass `shard_cache = None` for strictly uncached verification).
+/// Iteratively compute canonical `b3_tree` for `root_tree_oid` using a heap work stack and
+/// cycle guard (immune to stack overflow on deeply nested or cyclic trees).
 pub fn compute_tree_b3(
     repo_dir: &Path,
     reader: &mut BatchReader,
     fmt: ObjectFormat,
     ctx: &ContextKeys,
-    tree_oid: GitOid,
+    root_tree_oid: GitOid,
     blob_b3: &mut HashMap<GitOid, B3Digest>,
     tree_b3: &mut HashMap<GitOid, B3Digest>,
     mut shard_cache: Option<(&mut ShardCache, &mut Vec<(GitOid, B3Digest)>)>,
 ) -> Result<B3Digest, BridgeError> {
-    if let Some(&d) = tree_b3.get(&tree_oid) {
+    if let Some(&d) = tree_b3.get(&root_tree_oid) {
         return Ok(d);
     }
     if let Some((ref mut sc, _)) = shard_cache
-        && let Some(d) = sc.lookup(repo_dir, "bolt-obj-b3", tree_oid)?
+        && let Some(d) = sc.lookup(repo_dir, "bolt-obj-b3", root_tree_oid)?
     {
-        tree_b3.insert(tree_oid, d);
+        tree_b3.insert(root_tree_oid, d);
         return Ok(d);
     }
-    let (kind, raw) = reader.read_object(&tree_oid.to_hex())?.ok_or_else(|| BridgeError::general(format!("missing tree {}", tree_oid.to_hex())))?;
-    if kind != "tree" {
-        return Err(BridgeError::general(format!("expected tree {}, got {kind}", tree_oid.to_hex())));
+
+    struct Frame {
+        oid: GitOid,
+        entries: Vec<RawTreeEntry>,
+        next_idx: usize,
+        canon: Vec<CanonicalTreeEntryOid>,
     }
-    let parsed = parse_raw_tree(&raw, fmt)?;
-    let mut entries = Vec::with_capacity(parsed.len());
-    for entry in parsed {
-        let target = if entry.mode == 0o040000 {
-            let sub_cache = shard_cache.as_mut().map(|(sc, nc)| (&mut **sc, &mut **nc));
-            CanonicalTreeTargetOid::Tree(compute_tree_b3(repo_dir, reader, fmt, ctx, entry.oid, blob_b3, tree_b3, sub_cache)?)
-        } else if entry.mode == 0o160000 {
-            return Err(fail_submodule(&entry.name, entry.oid));
-        } else {
-            let d = if let Some(&cached) = blob_b3.get(&entry.oid) {
-                cached
-            } else if let Some((ref mut sc, _)) = shard_cache
-                && let Some(disk) = sc.lookup(repo_dir, "bolt-obj-b3", entry.oid)?
-            {
-                blob_b3.insert(entry.oid, disk);
-                disk
-            } else {
-                let (_, braw) = reader.read_object(&entry.oid.to_hex())?.ok_or_else(|| BridgeError::general(format!("missing blob {}", entry.oid.to_hex())))?;
-                let bd = ctx.hash_file(&braw);
-                blob_b3.insert(entry.oid, bd);
-                if let Some((_, ref mut nc)) = shard_cache {
-                    nc.push((entry.oid, bd));
+
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut visiting: HashSet<GitOid> = HashSet::new();
+
+    let push_tree = |oid: GitOid, reader: &mut BatchReader, stack: &mut Vec<Frame>, visiting: &mut HashSet<GitOid>| -> Result<(), BridgeError> {
+        if !visiting.insert(oid) {
+            return Err(BridgeError::general(format!("cyclic subtree reference at {}", oid.to_hex())));
+        }
+        let (kind, raw) = reader.read_object(&oid.to_hex())?.ok_or_else(|| BridgeError::general(format!("missing tree {}", oid.to_hex())))?;
+        if kind != "tree" {
+            return Err(BridgeError::general(format!("expected tree {}, got {kind}", oid.to_hex())));
+        }
+        let entries = parse_raw_tree(&raw, fmt)?;
+        let cap = entries.len();
+        stack.push(Frame { oid, entries, next_idx: 0, canon: Vec::with_capacity(cap) });
+        Ok(())
+    };
+
+    push_tree(root_tree_oid, reader, &mut stack, &mut visiting)?;
+
+    while let Some(frame) = stack.last_mut() {
+        if frame.next_idx < frame.entries.len() {
+            let entry = frame.entries[frame.next_idx].clone();
+            let file_type = entry.mode & 0o170000;
+            if file_type == 0o160000 {
+                return Err(fail_submodule(&entry.name, entry.oid));
+            } else if file_type == 0o040000 {
+                let resolved = if let Some(&d) = tree_b3.get(&entry.oid) {
+                    Some(d)
+                } else if let Some((ref mut sc, _)) = shard_cache
+                    && let Some(d) = sc.lookup(repo_dir, "bolt-obj-b3", entry.oid)?
+                {
+                    tree_b3.insert(entry.oid, d);
+                    Some(d)
+                } else {
+                    None
+                };
+                if let Some(d) = resolved {
+                    frame.canon.push(mk_canon_entry(&entry.mode_raw, entry.name, CanonicalTreeTargetOid::Tree(d))?);
+                    frame.next_idx += 1;
+                } else {
+                    push_tree(entry.oid, reader, &mut stack, &mut visiting)?;
                 }
-                bd
-            };
-            CanonicalTreeTargetOid::Blob(d)
-        };
-        entries.push(mk_canon_entry(&entry.mode_raw, entry.name, target)?);
+            } else {
+                let d = if let Some(&cached) = blob_b3.get(&entry.oid) {
+                    cached
+                } else if let Some((ref mut sc, _)) = shard_cache
+                    && let Some(disk) = sc.lookup(repo_dir, "bolt-obj-b3", entry.oid)?
+                {
+                    blob_b3.insert(entry.oid, disk);
+                    disk
+                } else {
+                    let (bkind, braw) =
+                        reader.read_object(&entry.oid.to_hex())?.ok_or_else(|| BridgeError::general(format!("missing blob {}", entry.oid.to_hex())))?;
+                    if bkind != "blob" {
+                        return Err(BridgeError::general(format!("expected blob {}, got {bkind}", entry.oid.to_hex())));
+                    }
+                    let bd = ctx.hash_file(&braw);
+                    blob_b3.insert(entry.oid, bd);
+                    if let Some((_, ref mut nc)) = shard_cache {
+                        nc.push((entry.oid, bd));
+                    }
+                    bd
+                };
+                frame.canon.push(mk_canon_entry(&entry.mode_raw, entry.name, CanonicalTreeTargetOid::Blob(d))?);
+                frame.next_idx += 1;
+            }
+        } else {
+            let done = stack.pop().expect("frame present");
+            visiting.remove(&done.oid);
+            let canonical = encode_canonical_tree_oid(&done.canon).map_err(BridgeError::general)?;
+            let d = ctx.hash_dir(&canonical);
+            tree_b3.insert(done.oid, d);
+            if let Some((_, ref mut nc)) = shard_cache {
+                nc.push((done.oid, d));
+            }
+        }
     }
-    let canonical = encode_canonical_tree_oid(&entries).map_err(BridgeError::general)?;
-    let d = ctx.hash_dir(&canonical);
-    tree_b3.insert(tree_oid, d);
-    if let Some((_, ref mut nc)) = shard_cache {
-        nc.push((tree_oid, d));
-    }
-    Ok(d)
+
+    Ok(tree_b3[&root_tree_oid])
 }
 
 #[cfg(test)]

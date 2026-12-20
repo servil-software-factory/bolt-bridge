@@ -4,6 +4,7 @@
 use crate::error::BridgeError;
 use git_bolt::canonical::sanitize_for_tty;
 use git_bolt::git::{GitOid, ObjectFormat};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -24,18 +25,31 @@ pub struct Repo {
     quarantined: bool,
 }
 
-/// Strip Windows verbatim UNC prefix (`\\?\`) emitted by `fs::canonicalize` so Git for Windows
-/// accepts the path in `--git-dir`.
-pub fn strip_windows_verbatim_prefix(s: &str) -> &str {
-    s.strip_prefix(r"\\?\").unwrap_or(s)
+/// Strip Windows verbatim prefix (`\\?\` or `\\?\UNC\`) emitted by `fs::canonicalize`
+/// so Git for Windows accepts both drive and network-share paths in `--git-dir` and hooks.
+pub fn strip_windows_verbatim_prefix(s: &str) -> Cow<'_, str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        Cow::Borrowed(rest)
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+/// True if `refname` lies inside a reserved namespace (`refs/bolt/` or `refs/replace/`,
+/// compared ASCII case-insensitively for macOS/Windows case-insensitive filesystems).
+pub fn is_reserved_bridge_ref(refname: &str) -> bool {
+    let lower = refname.to_ascii_lowercase();
+    lower == "refs/bolt" || lower.starts_with("refs/bolt/") || lower == "refs/replace" || lower.starts_with("refs/replace/")
 }
 
 pub fn canonicalize_git_path(path: &Path) -> Result<PathBuf, BridgeError> {
     let p = fs::canonicalize(path).map_err(|e| BridgeError::general(format!("open repo {}: {e}", path.display())))?;
     if let Some(s) = p.to_str() {
         let trimmed = strip_windows_verbatim_prefix(s);
-        if trimmed.len() != s.len() {
-            return Ok(PathBuf::from(trimmed));
+        if trimmed.as_ref() != s {
+            return Ok(PathBuf::from(trimmed.into_owned()));
         }
     }
     Ok(p)
@@ -164,14 +178,18 @@ impl Repo {
             }
         }
         script.extend_from_slice(b"prepare\0commit\0");
-        self.run(&["update-ref", "--stdin", "--no-deref", "-z"], Some(&script)).map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("cannot lock ref") || msg.contains("is at") || msg.contains("but expected") {
-                BridgeError::conflict(format!("atomic peer ref transaction conflicted: {msg}"))
-            } else {
-                e
-            }
-        })?;
+        run_git_raw_with_stderr(&self.real_git, &self.dir, &["update-ref", "--stdin", "--no-deref", "-z"], Some(&script), self.quarantined).map_err(
+            |(msg, stderr)| {
+                if (stderr.contains("is at ") && stderr.contains("but expected"))
+                    || stderr.contains("reference already exists")
+                    || stderr.contains("cannot lock ref")
+                {
+                    BridgeError::conflict(format!("atomic peer ref transaction conflicted: {stderr}"))
+                } else {
+                    BridgeError::general(msg)
+                }
+            },
+        )?;
         Ok(())
     }
 }
@@ -253,6 +271,10 @@ fn drain_bounded_stderr(stderr: Option<ChildStderr>) -> String {
 }
 
 fn run_git_raw(real_git: &Path, repo: &Path, args: &[&str], input: Option<&[u8]>, keep_quarantine: bool) -> Result<Vec<u8>, BridgeError> {
+    run_git_raw_with_stderr(real_git, repo, args, input, keep_quarantine).map_err(|(msg, _)| BridgeError::general(msg))
+}
+
+fn run_git_raw_with_stderr(real_git: &Path, repo: &Path, args: &[&str], input: Option<&[u8]>, keep_quarantine: bool) -> Result<Vec<u8>, (String, String)> {
     let mut cmd = build_git_cmd(real_git, repo, keep_quarantine);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
@@ -260,13 +282,13 @@ fn run_git_raw(real_git: &Path, repo: &Path, args: &[&str], input: Option<&[u8]>
     } else {
         cmd.stdin(Stdio::null());
     }
-    let mut child = cmd.spawn().map_err(|e| BridgeError::general(format!("spawn git {args:?}: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| (format!("spawn git {args:?}: {e}"), String::new()))?;
     let err_h = std::thread::spawn({
         let stderr = child.stderr.take();
         move || drain_bounded_stderr(stderr)
     });
     let write_h = if let Some(inp) = input {
-        let mut stdin = child.stdin.take().ok_or_else(|| BridgeError::general("missing git stdin pipe"))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| ("missing git stdin pipe".to_owned(), String::new()))?;
         let data = inp.to_vec();
         Some(std::thread::spawn(move || stdin.write_all(&data)))
     } else {
@@ -274,15 +296,15 @@ fn run_git_raw(real_git: &Path, repo: &Path, args: &[&str], input: Option<&[u8]>
     };
     let mut stdout = Vec::new();
     if let Some(mut out_pipe) = child.stdout.take() {
-        out_pipe.read_to_end(&mut stdout).map_err(|e| BridgeError::general(format!("read git {args:?} stdout: {e}")))?;
+        out_pipe.read_to_end(&mut stdout).map_err(|e| (format!("read git {args:?} stdout: {e}"), String::new()))?;
     }
-    let status = child.wait().map_err(|e| BridgeError::general(format!("wait git {args:?}: {e}")))?;
+    let status = child.wait().map_err(|e| (format!("wait git {args:?}: {e}"), String::new()))?;
     let err_s = err_h.join().unwrap_or_default();
     if let Some(wh) = write_h {
         let _ = wh.join();
     }
     if !status.success() {
-        return Err(BridgeError::general(format!("git {args:?} failed in {}: {err_s}", repo.display())));
+        return Err((format!("git {args:?} failed in {}: {err_s}", repo.display()), err_s));
     }
     Ok(stdout)
 }
@@ -303,6 +325,16 @@ pub fn refuse_symlink(path: &Path) -> Result<(), BridgeError> {
 }
 
 pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), BridgeError> {
+    atomic_write_with_mode(dest, bytes, false)
+}
+
+/// Atomically write an executable script with `0o755` set on the temp file BEFORE rename
+/// (eliminating any non-executable window when replacing hooks on a live repository).
+pub fn atomic_write_executable(dest: &Path, bytes: &[u8]) -> Result<(), BridgeError> {
+    atomic_write_with_mode(dest, bytes, true)
+}
+
+fn atomic_write_with_mode(dest: &Path, bytes: &[u8], executable: bool) -> Result<(), BridgeError> {
     refuse_symlink(dest)?;
     let parent = dest.parent().ok_or_else(|| BridgeError::general(format!("missing parent dir for {}", dest.display())))?;
     refuse_symlink(parent)?;
@@ -311,10 +343,20 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), BridgeError> 
     let fname = dest.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
     let tmp = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
     let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp).map_err(|e| BridgeError::general(format!("create temp {}: {e}", tmp.display())))?;
-    if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
         let _ = fs::remove_file(&tmp);
         return Err(BridgeError::general(format!("write temp {}: {e}", tmp.display())));
     }
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = f.set_permissions(fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(BridgeError::general(format!("chmod +x temp {}: {e}", tmp.display())));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
     drop(f);
     if let Err(e) = fs::rename(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
@@ -375,7 +417,7 @@ impl Drop for TempDir {
 pub struct BatchReader {
     child: Child,
     stdin: Option<BufWriter<ChildStdin>>,
-    stdout: BufReader<ChildStdout>,
+    stdout: Option<BufReader<ChildStdout>>,
     err_thread: Option<std::thread::JoinHandle<String>>,
 }
 
@@ -390,7 +432,7 @@ impl BatchReader {
             .spawn()
             .map_err(|e| BridgeError::general(format!("spawn cat-file --batch: {e}")))?;
         let stdin = Some(BufWriter::new(child.stdin.take().ok_or_else(|| BridgeError::general("missing cat-file stdin"))?));
-        let stdout = BufReader::with_capacity(256 * 1024, child.stdout.take().ok_or_else(|| BridgeError::general("missing cat-file stdout"))?);
+        let stdout = Some(BufReader::with_capacity(256 * 1024, child.stdout.take().ok_or_else(|| BridgeError::general("missing cat-file stdout"))?));
         let stderr = child.stderr.take();
         let err_thread = Some(std::thread::spawn(move || drain_bounded_stderr(stderr)));
         Ok(Self { child, stdin, stdout, err_thread })
@@ -398,6 +440,7 @@ impl BatchReader {
 
     fn take_err(&mut self) -> String {
         drop(self.stdin.take());
+        drop(self.stdout.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.err_thread.take().and_then(|h| h.join().ok()).unwrap_or_default()
@@ -416,12 +459,16 @@ impl BatchReader {
             return Err(BridgeError::general(format!("write cat-file spec: {e} ({err})")));
         }
         let mut line = String::new();
-        let n = (&mut self.stdout).take(512).read_line(&mut line).map_err(|e| BridgeError::general(format!("read cat-file header: {e}")))?;
+        let n = {
+            let stdout = self.stdout.as_mut().ok_or_else(|| BridgeError::general("cat-file stdout closed"))?;
+            stdout.take(512).read_line(&mut line).map_err(|e| BridgeError::general(format!("read cat-file header: {e}")))?
+        };
         if n == 0 {
             let err = self.take_err();
             return Err(BridgeError::general(format!("unexpected EOF from git cat-file --batch: {err}")));
         }
         if !line.ends_with('\n') {
+            let _ = self.take_err();
             return Err(BridgeError::general("oversized or truncated cat-file --batch header"));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -431,35 +478,46 @@ impl BatchReader {
         let mut parts = trimmed.split(' ');
         let _oid = parts.next().ok_or_else(|| BridgeError::general("malformed cat-file header"))?;
         let kind = parts.next().ok_or_else(|| BridgeError::general("malformed cat-file kind"))?.to_owned();
-        let size: usize = parts
-            .next()
-            .ok_or_else(|| BridgeError::general("malformed cat-file size"))?
-            .parse::<u64>()
-            .ok()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| BridgeError::general(format!("bad object size in {:?}", sanitize_for_tty(trimmed))))?;
+        let size: usize = match parts.next().and_then(|s| s.parse::<u64>().ok()).and_then(|n| usize::try_from(n).ok()) {
+            Some(s) => s,
+            None => {
+                let _ = self.take_err();
+                return Err(BridgeError::general(format!("bad object size in {:?}", sanitize_for_tty(trimmed))));
+            }
+        };
         let mut buf = Vec::new();
         let mut remaining = size;
         let mut chunk = [0u8; 64 * 1024];
         while remaining > 0 {
             let want = remaining.min(chunk.len());
-            self.stdout.read_exact(&mut chunk[..want]).map_err(|e| BridgeError::general(format!("read cat-file payload: {e}")))?;
-            buf.try_reserve(want).map_err(|_| BridgeError::general(format!("object payload allocation failed ({size} bytes)")))?;
+            if let Err(e) = self.stdout.as_mut().expect("stdout open").read_exact(&mut chunk[..want]) {
+                let _ = self.take_err();
+                return Err(BridgeError::general(format!("read cat-file payload: {e}")));
+            }
+            if buf.try_reserve(want).is_err() {
+                let _ = self.take_err();
+                return Err(BridgeError::general(format!("object payload allocation failed ({size} bytes)")));
+            }
             buf.extend_from_slice(&chunk[..want]);
             remaining -= want;
         }
         let mut lf = [0u8; 1];
-        self.stdout.read_exact(&mut lf).map_err(|e| BridgeError::general(format!("read cat-file trailing LF: {e}")))?;
+        if let Err(e) = self.stdout.as_mut().expect("stdout open").read_exact(&mut lf) {
+            let _ = self.take_err();
+            return Err(BridgeError::general(format!("read cat-file trailing LF: {e}")));
+        }
         Ok(Some((kind, buf)))
     }
 }
 
 impl Drop for BatchReader {
     fn drop(&mut self) {
-        // Close stdin FIRST so git (and any Windows cmd\git.exe grandchild) sees clean EOF and exits!
+        // Close BOTH stdin AND stdout BEFORE waiting so neither Windows grandchildren nor
+        // unread stdout pipes on error paths can deadlock `wait()`!
         if let Some(mut stdin) = self.stdin.take() {
             let _ = stdin.flush();
         }
+        drop(self.stdout.take());
         let _ = self.child.wait();
         if let Some(h) = self.err_thread.take() {
             let _ = h.join();
@@ -470,7 +528,7 @@ impl Drop for BatchReader {
 pub struct BatchMktree {
     child: Child,
     stdin: Option<BufWriter<ChildStdin>>,
-    stdout: BufReader<ChildStdout>,
+    stdout: Option<BufReader<ChildStdout>>,
     fmt: ObjectFormat,
     err_thread: Option<std::thread::JoinHandle<String>>,
 }
@@ -486,7 +544,7 @@ impl BatchMktree {
             .spawn()
             .map_err(|e| BridgeError::general(format!("spawn mktree --batch -z: {e}")))?;
         let stdin = Some(BufWriter::new(child.stdin.take().ok_or_else(|| BridgeError::general("missing mktree stdin"))?));
-        let stdout = BufReader::new(child.stdout.take().ok_or_else(|| BridgeError::general("missing mktree stdout"))?);
+        let stdout = Some(BufReader::new(child.stdout.take().ok_or_else(|| BridgeError::general("missing mktree stdout"))?));
         let stderr = child.stderr.take();
         let err_thread = Some(std::thread::spawn(move || drain_bounded_stderr(stderr)));
         Ok(Self { child, stdin, stdout, fmt: repo.fmt(), err_thread })
@@ -495,7 +553,7 @@ impl BatchMktree {
     pub fn write_tree(&mut self, entries: &[(u32, &[u8], GitOid)]) -> Result<GitOid, BridgeError> {
         let stdin = self.stdin.as_mut().ok_or_else(|| BridgeError::general("mktree stdin closed"))?;
         for &(mode, name, oid) in entries {
-            let obj_type = match mode {
+            let obj_type = match mode & 0o170000 {
                 0o040000 => "tree",
                 0o160000 => "commit",
                 _ => "blob",
@@ -506,9 +564,15 @@ impl BatchMktree {
         }
         stdin.write_all(&[0u8]).and_then(|()| stdin.flush()).map_err(|e| BridgeError::general(e.to_string()))?;
         let mut line = String::new();
-        let n = self.stdout.read_line(&mut line).map_err(|e| BridgeError::general(e.to_string()))?;
+        let n = self
+            .stdout
+            .as_mut()
+            .ok_or_else(|| BridgeError::general("mktree stdout closed"))?
+            .read_line(&mut line)
+            .map_err(|e| BridgeError::general(e.to_string()))?;
         if n == 0 {
             drop(self.stdin.take());
+            drop(self.stdout.take());
             let _ = self.child.kill();
             let _ = self.child.wait();
             let err = self.err_thread.take().and_then(|h| h.join().ok()).unwrap_or_default();
@@ -523,6 +587,7 @@ impl Drop for BatchMktree {
         if let Some(mut stdin) = self.stdin.take() {
             let _ = stdin.flush();
         }
+        drop(self.stdout.take());
         let _ = self.child.wait();
         if let Some(h) = self.err_thread.take() {
             let _ = h.join();
