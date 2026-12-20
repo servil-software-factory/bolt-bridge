@@ -312,3 +312,9 @@ fn git_bolt_v5_stamped_commits_and_gbix_v2_index_interoperate_across_sha1_and_sh
     let (_, links1_new) = git_bolt::hooks::inspect_revision_links(&mut r1, "refs/heads/main", None, None, true, false).unwrap();
     assert_eq!(links1_new.unwrap().digest, links2.unwrap().digest, "stamped commit canonical H3 must match across SHA-1 and SHA-256");
 }
+
+#[test]
+fn windows_verbatim_unc_prefix_is_stripped_for_git_dir() {
+    assert_eq!(bolt_bridge::strip_windows_verbatim_prefix(r"\\?\C:\Users\runner\repo.git"), r"C:\Users\runner\repo.git");
+    assert_eq!(bolt_bridge::strip_windows_verbatim_prefix("/tmp/repo.git"), "/tmp/repo.git");
+}

@@ -69,14 +69,14 @@ jobs:
             --github-step-summary
 
   msrv:
-    name: MSRV (Rust 1.89)
+    name: MSRV (Rust 1.94)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
-          toolchain: '1.89.0'
+          toolchain: '1.94.0'
       - run: cargo check --locked --all-targets
 
   windows:

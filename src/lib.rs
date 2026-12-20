@@ -23,5 +23,5 @@ pub use bridge::{
     cmd_status as status, cmd_sync as sync, cmd_verify_parity as verify_parity, parse_hook_lines,
 };
 pub use error::{BridgeError, ErrorKind};
-pub use git::{Repo, RepoPair, current_git_dir};
+pub use git::{Repo, RepoPair, current_git_dir, strip_windows_verbatim_prefix};
 pub use migrate::{MigrateStats, RefSpec, cmd_migrate as migrate};

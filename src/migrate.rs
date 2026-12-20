@@ -259,7 +259,7 @@ pub fn cmd_migrate(
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| BridgeError::general(format!("spawn cat-file --batch: {e}")))?;
     let mut cat_in = cat.stdin.take().ok_or_else(|| BridgeError::general("missing cat-file stdin"))?;

@@ -67,7 +67,7 @@ Measured on bare-metal AMD Ryzen Threadripper PRO 7975WX (32 cores / 64 threads,
 
 ## 60-Second Quickstart
 
-Requires **Git 2.45+** (Git 2.54+ recommended if clients also use `git-bolt`) and Rust **1.89+**.
+Requires **Git 2.45+** (Git 2.54+ recommended if clients also use `git-bolt`) and Rust **1.94+**.
 
 ```sh
 # 1. Build bolt-bridge

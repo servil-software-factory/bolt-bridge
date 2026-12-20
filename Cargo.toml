@@ -2,11 +2,10 @@
 name = "bolt-bridge"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 license = "Apache-2.0 OR MIT"
 description = "Linearizable bidirectional SHA-1 <-> SHA-256 Git bridge and migration tool verified by canonical 256-bit BLAKE3 (git-bolt)"
 repository = "https://github.com/servil-software-factory/bolt-bridge"
-homepage = "https://github.com/servil-software-factory/bolt-bridge"
 readme = "README.md"
 keywords = ["git", "sha256", "blake3", "migration", "bridge"]
 categories = ["command-line-utilities", "development-tools", "cryptography"]

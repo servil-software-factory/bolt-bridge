@@ -7,10 +7,13 @@ semantic fault one at a time and asserts that the witness test compiles and
 fails at runtime (exit code 100 + FAIL line in nextest output).
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -118,6 +121,8 @@ def main() -> int:
         env["CARGO_TARGET_DIR"] = os.path.join(tmp, "target")
         env["CARGO_PROFILE_TEST_OPT_LEVEL"] = "0"
         env["CARGO_INCREMENTAL"] = "1"
+        env["CARGO_TERM_COLOR"] = "never"
+        env["NEXTEST_COLOR"] = "never"
 
         base = subprocess.run(["cargo", "nextest", "run", "--locked", "--no-fail-fast"], cwd=work, env=env, capture_output=True, text=True)
         if base.returncode != 0:
@@ -143,7 +148,7 @@ def main() -> int:
             finally:
                 open(path, "w", encoding="utf-8").write(orig)
 
-            combined = p.stdout + p.stderr
+            combined = ANSI_RE.sub("", p.stdout + p.stderr)
             if p.returncode != 100 or "FAIL [" not in combined:
                 print(f"ESCAPED ({idx}/{total}): {name} (rc={p.returncode})\n{combined}", file=sys.stderr)
                 return 1

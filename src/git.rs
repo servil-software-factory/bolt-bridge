@@ -24,9 +24,26 @@ pub struct Repo {
     quarantined: bool,
 }
 
+/// Strip Windows verbatim UNC prefix (`\\?\`) emitted by `fs::canonicalize` so Git for Windows
+/// accepts the path in `--git-dir`.
+pub fn strip_windows_verbatim_prefix(s: &str) -> &str {
+    s.strip_prefix(r"\\?\").unwrap_or(s)
+}
+
+pub fn canonicalize_git_path(path: &Path) -> Result<PathBuf, BridgeError> {
+    let p = fs::canonicalize(path).map_err(|e| BridgeError::general(format!("open repo {}: {e}", path.display())))?;
+    if let Some(s) = p.to_str() {
+        let trimmed = strip_windows_verbatim_prefix(s);
+        if trimmed.len() != s.len() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    Ok(p)
+}
+
 impl Repo {
     pub fn open(real_git: &Path, path: &Path) -> Result<Self, BridgeError> {
-        let dir = fs::canonicalize(path).map_err(|e| BridgeError::general(format!("open repo {}: {e}", path.display())))?;
+        let dir = canonicalize_git_path(path)?;
         let raw = run_git_raw(real_git, &dir, &["rev-parse", "--show-object-format"], None, false)?;
         let fmt = match String::from_utf8_lossy(&raw).trim() {
             "sha1" => ObjectFormat::Sha1,
@@ -357,7 +374,7 @@ impl Drop for TempDir {
 
 pub struct BatchReader {
     child: Child,
-    stdin: BufWriter<ChildStdin>,
+    stdin: Option<BufWriter<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
     err_thread: Option<std::thread::JoinHandle<String>>,
 }
@@ -372,7 +389,7 @@ impl BatchReader {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| BridgeError::general(format!("spawn cat-file --batch: {e}")))?;
-        let stdin = BufWriter::new(child.stdin.take().ok_or_else(|| BridgeError::general("missing cat-file stdin"))?);
+        let stdin = Some(BufWriter::new(child.stdin.take().ok_or_else(|| BridgeError::general("missing cat-file stdin"))?));
         let stdout = BufReader::with_capacity(256 * 1024, child.stdout.take().ok_or_else(|| BridgeError::general("missing cat-file stdout"))?);
         let stderr = child.stderr.take();
         let err_thread = Some(std::thread::spawn(move || drain_bounded_stderr(stderr)));
@@ -380,6 +397,7 @@ impl BatchReader {
     }
 
     fn take_err(&mut self) -> String {
+        drop(self.stdin.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.err_thread.take().and_then(|h| h.join().ok()).unwrap_or_default()
@@ -389,7 +407,11 @@ impl BatchReader {
         if spec.contains('\n') || spec.contains('\r') || spec.contains('\0') {
             return Err(BridgeError::general("invalid object spec containing control bytes"));
         }
-        if let Err(e) = self.stdin.write_all(spec.as_bytes()).and_then(|()| self.stdin.write_all(b"\n")).and_then(|()| self.stdin.flush()) {
+        let write_res = match self.stdin.as_mut() {
+            Some(stdin) => stdin.write_all(spec.as_bytes()).and_then(|()| stdin.write_all(b"\n")).and_then(|()| stdin.flush()),
+            None => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "cat-file stdin closed")),
+        };
+        if let Err(e) = write_res {
             let err = self.take_err();
             return Err(BridgeError::general(format!("write cat-file spec: {e} ({err})")));
         }
@@ -434,8 +456,10 @@ impl BatchReader {
 
 impl Drop for BatchReader {
     fn drop(&mut self) {
-        let _ = self.stdin.flush();
-        let _ = self.child.kill();
+        // Close stdin FIRST so git (and any Windows cmd\git.exe grandchild) sees clean EOF and exits!
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.flush();
+        }
         let _ = self.child.wait();
         if let Some(h) = self.err_thread.take() {
             let _ = h.join();
@@ -445,7 +469,7 @@ impl Drop for BatchReader {
 
 pub struct BatchMktree {
     child: Child,
-    stdin: BufWriter<ChildStdin>,
+    stdin: Option<BufWriter<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
     fmt: ObjectFormat,
     err_thread: Option<std::thread::JoinHandle<String>>,
@@ -461,7 +485,7 @@ impl BatchMktree {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| BridgeError::general(format!("spawn mktree --batch -z: {e}")))?;
-        let stdin = BufWriter::new(child.stdin.take().ok_or_else(|| BridgeError::general("missing mktree stdin"))?);
+        let stdin = Some(BufWriter::new(child.stdin.take().ok_or_else(|| BridgeError::general("missing mktree stdin"))?));
         let stdout = BufReader::new(child.stdout.take().ok_or_else(|| BridgeError::general("missing mktree stdout"))?);
         let stderr = child.stderr.take();
         let err_thread = Some(std::thread::spawn(move || drain_bounded_stderr(stderr)));
@@ -469,20 +493,22 @@ impl BatchMktree {
     }
 
     pub fn write_tree(&mut self, entries: &[(u32, &[u8], GitOid)]) -> Result<GitOid, BridgeError> {
+        let stdin = self.stdin.as_mut().ok_or_else(|| BridgeError::general("mktree stdin closed"))?;
         for &(mode, name, oid) in entries {
             let obj_type = match mode {
                 0o040000 => "tree",
                 0o160000 => "commit",
                 _ => "blob",
             };
-            write!(self.stdin, "{mode:06o} {obj_type} {}\t", oid.to_hex()).map_err(|e| BridgeError::general(e.to_string()))?;
-            self.stdin.write_all(name).map_err(|e| BridgeError::general(e.to_string()))?;
-            self.stdin.write_all(&[0u8]).map_err(|e| BridgeError::general(e.to_string()))?;
+            write!(stdin, "{mode:06o} {obj_type} {}\t", oid.to_hex()).map_err(|e| BridgeError::general(e.to_string()))?;
+            stdin.write_all(name).map_err(|e| BridgeError::general(e.to_string()))?;
+            stdin.write_all(&[0u8]).map_err(|e| BridgeError::general(e.to_string()))?;
         }
-        self.stdin.write_all(&[0u8]).and_then(|()| self.stdin.flush()).map_err(|e| BridgeError::general(e.to_string()))?;
+        stdin.write_all(&[0u8]).and_then(|()| stdin.flush()).map_err(|e| BridgeError::general(e.to_string()))?;
         let mut line = String::new();
         let n = self.stdout.read_line(&mut line).map_err(|e| BridgeError::general(e.to_string()))?;
         if n == 0 {
+            drop(self.stdin.take());
             let _ = self.child.kill();
             let _ = self.child.wait();
             let err = self.err_thread.take().and_then(|h| h.join().ok()).unwrap_or_default();
@@ -494,8 +520,9 @@ impl BatchMktree {
 
 impl Drop for BatchMktree {
     fn drop(&mut self) {
-        let _ = self.stdin.flush();
-        let _ = self.child.kill();
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.flush();
+        }
         let _ = self.child.wait();
         if let Some(h) = self.err_thread.take() {
             let _ = h.join();
@@ -506,7 +533,7 @@ impl Drop for BatchMktree {
 pub fn current_git_dir(real_git: &Path) -> Result<PathBuf, BridgeError> {
     if let Some(d) = std::env::var_os("GIT_DIR") {
         let p = PathBuf::from(d);
-        return Ok(fs::canonicalize(&p).unwrap_or(p));
+        return Ok(canonicalize_git_path(&p).unwrap_or(p));
     }
     let out = Command::new(real_git)
         .args(["rev-parse", "--git-dir"])
@@ -519,5 +546,5 @@ pub fn current_git_dir(real_git: &Path) -> Result<PathBuf, BridgeError> {
         return Err(BridgeError::general(format!("not inside a Git repository: {}", sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim()))));
     }
     let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    Ok(fs::canonicalize(&p).unwrap_or(p))
+    Ok(canonicalize_git_path(&p).unwrap_or(p))
 }
