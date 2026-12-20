@@ -62,6 +62,18 @@ fn stamp_install_and_blake3_ref_validate_release_tags_and_sidecars() {
     assert!(stamped_text.contains(&format!("SHA256_X86_64_LINUX='{d_sha}'")));
     assert!(stamped_text.contains(&format!("B3_AARCH64_DARWIN='{d_b3}'")));
 
+    // 2b. Verify stamp_install.py also accepts CRLF-checked-out install.sh (Windows autocrlf).
+    let crlf_src = td.join("install.crlf.sh");
+    let crlf_out = td.join("install.crlf.out.sh");
+    let raw_lf = fs::read_to_string(root.join("install.sh")).unwrap().replace("\r\n", "\n");
+    fs::write(&crlf_src, raw_lf.replace('\n', "\r\n")).unwrap();
+    let ok_crlf = Command::new(python())
+        .arg(root.join("tools/stamp_install.py"))
+        .args([valid_tag, crlf_src.to_str().unwrap(), crlf_out.to_str().unwrap(), x86.to_str().unwrap(), arm.to_str().unwrap(), mac.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ok_crlf.status.success(), "stamp_install.py must handle CRLF input: {}", String::from_utf8_lossy(&ok_crlf.stderr));
+
     // 3. Reject invalid release tag grammar.
     let bad_tag = Command::new(python())
         .arg(root.join("tools/stamp_install.py"))

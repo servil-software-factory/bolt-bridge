@@ -253,8 +253,8 @@ pub fn cmd_migrate(
         }
     }
     let reachable_bytes = pair.src.run(&["rev-list", "--objects", "--no-object-names", "--stdin"], Some(&rev_stdin))?;
-    let reachable_oids: Vec<String> = String::from_utf8_lossy(&reachable_bytes).lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
-    let total_expected = u32::try_from(reachable_oids.len()).map_err(|_| BridgeError::general("reachable object count exceeds u32::MAX"))?;
+    let total_objects = reachable_bytes.split(|&b| b == b'\n').filter(|line| !line.trim_ascii().is_empty()).count();
+    let total_expected = u32::try_from(total_objects).map_err(|_| BridgeError::general("reachable object count exceeds u32::MAX"))?;
 
     let pack_dir = pair.dst.dir().join("objects/pack");
     fs::create_dir_all(&pack_dir).map_err(|e| BridgeError::general(format!("create objects/pack: {e}")))?;
@@ -286,12 +286,14 @@ pub fn cmd_migrate(
             .map_err(|e| BridgeError::general(format!("spawn cat-file --batch: {e}")))?,
     );
     let mut cat_in = cat.0.stdin.take().ok_or_else(|| BridgeError::general("missing cat-file stdin"))?;
-    let feed_oids = reachable_oids.clone();
     let feeder = std::thread::spawn(move || -> std::io::Result<()> {
         let mut bw = BufWriter::with_capacity(256 * 1024, &mut cat_in);
-        for oid in &feed_oids {
-            bw.write_all(oid.as_bytes())?;
-            bw.write_all(b"\n")?;
+        for line in reachable_bytes.split(|&b| b == b'\n') {
+            let t = line.trim_ascii();
+            if !t.is_empty() {
+                bw.write_all(t)?;
+                bw.write_all(b"\n")?;
+            }
         }
         bw.flush()
     });
@@ -299,7 +301,8 @@ pub fn cmd_migrate(
 
     let ctx = ContextKeys::new();
     let mut blob_map: FxHashMap<GitOid, (GitOid, B3Digest)> = FxHashMap::default();
-    let mut raw_trees: FxHashMap<GitOid, Vec<u8>> = FxHashMap::default();
+    let mut tree_oids: Vec<GitOid> = Vec::new();
+    let mut raw_trees: Vec<Vec<u8>> = Vec::new();
     let mut raw_commits: FxHashMap<GitOid, Vec<u8>> = FxHashMap::default();
     let mut raw_tags: FxHashMap<GitOid, Vec<u8>> = FxHashMap::default();
     let mut blob_batch: Vec<(GitOid, Vec<u8>)> = Vec::new();
@@ -331,7 +334,7 @@ pub fn cmd_migrate(
     };
 
     let mut header_line = String::new();
-    for _ in 0..reachable_oids.len() {
+    for _ in 0..total_objects {
         header_line.clear();
         let n = cat_out.read_line(&mut header_line).map_err(|e| BridgeError::general(format!("read cat-file header: {e}")))?;
         if n == 0 {
@@ -364,7 +367,8 @@ pub fn cmd_migrate(
                 }
             }
             "tree" => {
-                raw_trees.insert(oid, payload);
+                tree_oids.push(oid);
+                raw_trees.push(payload);
             }
             "commit" => {
                 raw_commits.insert(oid, payload);
@@ -384,31 +388,44 @@ pub fn cmd_migrate(
         return Err(BridgeError::general("git cat-file --batch failed during migrate"));
     }
 
-    // Phase 2: O(V + E) Kahn wave-parallel bottom-up tree translation (strictly fail-closed on 160000 gitlinks!).
-    let tree_oids: Vec<GitOid> = raw_trees.keys().copied().collect();
+    // Phase 2: Low-RAM O(V + E) Kahn wave-parallel bottom-up tree translation.
+    // Scans raw tree bytes directly (zero per-entry heap allocations) to build the DAG,
+    // parses only the active wave, and frees each wave's raw bytes immediately upon completion!
     let tree_idx: FxHashMap<GitOid, usize> = tree_oids.iter().enumerate().map(|(i, &o)| (o, i)).collect();
-    let mut parsed_trees: Vec<Vec<crate::translate::RawTreeEntry>> = Vec::with_capacity(tree_oids.len());
     let mut tree_indeg = vec![0u32; tree_oids.len()];
     let mut tree_parents: Vec<Vec<usize>> = vec![Vec::new(); tree_oids.len()];
-    for (i, &oid) in tree_oids.iter().enumerate() {
-        let entries = parse_raw_tree(&raw_trees[&oid], pair.src.fmt())?;
+    let src_oid_len = pair.src.fmt().oid_len();
+    for (i, raw) in raw_trees.iter().enumerate() {
         let mut seen_children: FxHashSet<usize> = FxHashSet::default();
-        for e in &entries {
-            let ftype = e.mode & 0o170000;
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let sp = raw[pos..].iter().position(|&b| b == b' ').ok_or_else(|| BridgeError::general("malformed tree mode"))? + pos;
+            let mode_raw = &raw[pos..sp];
+            if mode_raw.is_empty() || !mode_raw.iter().all(|b| matches!(b, b'0'..=b'7')) {
+                return Err(BridgeError::general("bad octal mode in tree"));
+            }
+            let mode = u32::from_str_radix(std::str::from_utf8(mode_raw).expect("ascii"), 8).map_err(|_| BridgeError::general("bad octal mode in tree"))?;
+            let nul = raw[sp + 1..].iter().position(|&b| b == 0).ok_or_else(|| BridgeError::general("malformed tree entry name"))? + sp + 1;
+            let name = &raw[sp + 1..nul];
+            let oid_end = nul + 1 + src_oid_len;
+            if oid_end > raw.len() {
+                return Err(BridgeError::general("truncated tree object OID"));
+            }
+            let child_oid = GitOid::from_bytes(&raw[nul + 1..oid_end], pair.src.fmt()).map_err(BridgeError::general)?;
+            let ftype = mode & 0o170000;
             if ftype == 0o160000 {
-                return Err(fail_submodule(&e.name, e.oid));
+                return Err(fail_submodule(name, child_oid));
             }
             if ftype == 0o040000 {
-                let &ci = tree_idx.get(&e.oid).ok_or_else(|| BridgeError::general("missing reachable child subtree"))?;
+                let &ci = tree_idx.get(&child_oid).ok_or_else(|| BridgeError::general("missing reachable child subtree"))?;
                 if seen_children.insert(ci) {
                     tree_indeg[i] += 1;
                     tree_parents[ci].push(i);
                 }
             }
+            pos = oid_end;
         }
-        parsed_trees.push(entries);
     }
-    drop(raw_trees);
 
     let mut tree_map: FxHashMap<GitOid, (GitOid, B3Digest, B3Digest)> = FxHashMap::with_capacity_and_hasher(tree_oids.len(), Default::default());
     let mut dst_blob_b3: FxHashMap<GitOid, B3Digest> = blob_map.values().copied().collect();
@@ -418,10 +435,10 @@ pub fn cmd_migrate(
     while !tree_wave.is_empty() {
         let process_tree = |&i: &usize| -> Result<(GitOid, GitOid, B3Digest, B3Digest, Vec<u8>), BridgeError> {
             let soid = tree_oids[i];
-            let entries = &parsed_trees[i];
+            let entries = parse_raw_tree(&raw_trees[i], pair.src.fmt())?;
             let mut dst_raw = Vec::with_capacity(entries.len() * 48);
             let mut canon_src = Vec::with_capacity(entries.len());
-            for e in entries {
+            for e in &entries {
                 let (doid, target) = if (e.mode & 0o170000) == 0o040000 {
                     let &(d, sb3, _) = tree_map.get(&e.oid).ok_or_else(|| BridgeError::general("missing child tree"))?;
                     (d, CanonicalTreeTargetOid::Tree(sb3))
@@ -472,6 +489,7 @@ pub fn cmd_migrate(
         trees_done += tree_wave.len();
         let mut next_wave = Vec::new();
         for i in tree_wave {
+            raw_trees[i] = Vec::new();
             for &pi in &tree_parents[i] {
                 tree_indeg[pi] -= 1;
                 if tree_indeg[pi] == 0 {
@@ -486,7 +504,7 @@ pub fn cmd_migrate(
     }
     dst_blob_b3.clear();
     dst_tree_b3.clear();
-    drop(parsed_trees);
+    drop(raw_trees);
 
     // Phase 3: O(V + E) Kahn wave-parallel topological commit translation + non-tautological `VerifiedCommit` H3 check!
     let commit_oids: Vec<GitOid> = raw_commits.keys().copied().collect();

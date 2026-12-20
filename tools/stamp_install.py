@@ -20,7 +20,7 @@ for (key, target), directory in zip(TARGETS, sys.argv[4:]):
         if not line:
             sys.exit(f"{path}: expected '<64 hex>  bolt-bridge-{target}' and a newline")
         values[f"{name}_{key}"] = line[1]
-text = original = pathlib.Path(source).read_bytes().decode()
+text = original = pathlib.Path(source).read_bytes().decode().replace("\r\n", "\n")
 for name, value in values.items():
     text, count = re.subn(rf"^{name}=''$", f"{name}='{value}'", text, flags=re.M)
     if count != 1:

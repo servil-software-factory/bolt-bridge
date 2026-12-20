@@ -208,7 +208,7 @@ def main() -> int:
     fetch_s = time.perf_counter() - t_fetch0
     new_tip = run(["git", "--git-dir", str(sha1), "rev-parse", ref], env=env).stdout.strip()
 
-    repack_sentinel = sha256 / ".bolt-bridge-repacked-v1"
+    repack_sentinel = sha256 / ".bolt-bridge-repacked-v2"
     t_sync0 = time.perf_counter()
     if cold or not (sha256 / "bolt-rev").exists():
         run([bolt_bridge_bin, "migrate", str(sha1), str(sha256), "--ref", ref], env=env)
@@ -218,9 +218,9 @@ def main() -> int:
         mode = "sync"
     sync_s = time.perf_counter() - t_sync0
     if not repack_sentinel.exists():
-        # Delta-compress the initial Packfile v2 once so Actions caches & native SHA-256 bundles shrink ~15x!
-        run(["git", "--git-dir", str(sha256), "repack", "-a", "-d", "-q"], env=env)
-        repack_sentinel.write_text("1\n", encoding="utf-8")
+        # Recompute deltas (-f) with bounded memory so Actions caches & native SHA-256 bundles shrink ~15x!
+        run(["git", "--git-dir", str(sha256), "repack", "-a", "-d", "-f", "--window-memory=512m", "--threads=2", "-q"], env=env)
+        repack_sentinel.write_text("2\n", encoding="utf-8")
 
     t_ver0 = time.perf_counter()
     run([bolt_bridge_bin, "verify", str(sha1), str(sha256)], env=env)

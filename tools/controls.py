@@ -77,8 +77,8 @@ CONTROLS = [
     (
         "submodule_fails_closed_in_migrate",
         "src/migrate.rs",
-        "            if ftype == 0o160000 {\n                return Err(fail_submodule(&e.name, e.oid));\n            }",
-        "            if false && ftype == 0o160000 {\n                return Err(fail_submodule(&e.name, e.oid));\n            }",
+        "            if ftype == 0o160000 {\n                return Err(fail_submodule(name, child_oid));\n            }",
+        "            if false && ftype == 0o160000 {\n                return Err(fail_submodule(name, child_oid));\n            }",
         ("tags_and_submodules", "submodule_gitlink_fails_closed_in_both_migrate_and_live_push"),
     ),
     (
