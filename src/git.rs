@@ -42,16 +42,14 @@ pub(crate) fn strip_windows_verbatim_prefix(s: &str) -> Cow<'_, str> {
 }
 
 /// True if `refname` lies inside a reserved namespace (`refs/bolt/` or `refs/replace/`,
-/// compared ASCII case-insensitively and stripping trailing `.`/space aliases on Windows/HFS+).
+/// compared ASCII case-insensitively and normalizing trailing `.`/space (NTFS) and
+/// non-ASCII ignorable codepoints (HFS+) without collapsing distinct ASCII names like `refs/bo-lt/`).
 pub fn is_reserved_bridge_ref(refname: &str) -> bool {
     let mut parts = refname.split('/');
     let Some(first) = parts.next() else { return false };
     let Some(second) = parts.next() else { return false };
-    let norm = |s: &str| s.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    let f = norm(first);
-    let s = norm(second);
-    let s_ascii: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    f == "refs" && matches!(s.as_str(), "bolt" | "replace") || (f == "refs" && matches!(s_ascii.as_str(), "bolt" | "replace"))
+    let norm = |s: &str| s.chars().filter(|c| c.is_ascii()).collect::<String>().trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    norm(first) == "refs" && matches!(norm(second).as_str(), "bolt" | "replace")
 }
 
 /// Resolution state of a Git ref name.
@@ -736,5 +734,15 @@ mod tests {
         assert_eq!(strip_windows_verbatim_prefix(r"\\?\UNC\server\share\a.git").as_ref(), r"\\server\share\a.git");
         assert_eq!(strip_windows_verbatim_prefix(r"\\server\share\a.git").as_ref(), r"\\server\share\a.git");
         assert_eq!(strip_windows_verbatim_prefix("/srv/git/a.git").as_ref(), "/srv/git/a.git");
+    }
+
+    #[test]
+    fn reserved_bridge_refs_reject_aliases_without_blocking_distinct_ascii_namespaces() {
+        assert!(is_reserved_bridge_ref("refs/bolt/index"));
+        assert!(is_reserved_bridge_ref("refs/BOLT./index"));
+        assert!(is_reserved_bridge_ref("refs/bo\u{200c}lt/index"));
+        assert!(is_reserved_bridge_ref("refs/replace/deadbeef"));
+        assert!(!is_reserved_bridge_ref("refs/bo-lt/topic"));
+        assert!(!is_reserved_bridge_ref("refs/re-place/test"));
     }
 }

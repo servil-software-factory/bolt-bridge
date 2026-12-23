@@ -5,6 +5,8 @@ mod common;
 use common::{TestDir, bridge, bridge_ok, git, git_in, git_raw_in};
 use git_bolt::git::resolve_real_git;
 use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 #[test]
 fn rejects_client_push_to_refs_bolt_index_and_refs_replace() {
@@ -592,4 +594,113 @@ fn diamond_merge_dag_verifies_in_linear_time() {
     git(&src, &home, &["update-ref", "refs/heads/main", &tip]);
     bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap()]);
     bridge_ok(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
+}
+
+#[test]
+fn rule2_policy_scope_journal_matching_concurrent_creates_rollback_and_reserved_refs() {
+    let td = TestDir::create("rule2-fixes");
+    let home = td.home();
+    let r1 = td.path().join("r1.git");
+    let r2 = td.path().join("r2.git");
+    bridge_ok(&home, &["init-pair", r1.to_str().unwrap(), r2.to_str().unwrap()]);
+
+    let w1 = td.path().join("w1");
+    git(td.path(), &home, &["clone", "-q", r1.to_str().unwrap(), w1.to_str().unwrap()]);
+    git(&w1, &home, &["checkout", "-q", "-b", "main"]);
+    fs::write(w1.join("a.txt"), "one\n").unwrap();
+    git(&w1, &home, &["add", "."]);
+    git(&w1, &home, &["commit", "-q", "-m", "c1"]);
+    let c1 = git(&w1, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    fs::write(w1.join("a.txt"), "two\n").unwrap();
+    git(&w1, &home, &["add", "."]);
+    git(&w1, &home, &["commit", "-q", "-m", "c2"]);
+    let c2 = git(&w1, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(&w1, &home, &["tag", "v1", &c1]);
+    // 1. Valid distinct ASCII namespace `refs/bo-lt/topic` is NOT falsely classified as reserved!
+    git(&w1, &home, &["push", "-q", "origin", "main", "refs/tags/v1", "HEAD:refs/bo-lt/topic"]);
+    bridge_ok(&home, &["verify", r1.to_str().unwrap(), r2.to_str().unwrap()]);
+    assert!(!git(&r2, &home, &["rev-parse", "refs/bo-lt/topic"]).trim().is_empty());
+
+    // 2. Git scopes `receive.denyDeletes` & `receive.denyNonFastForwards` to `refs/heads/*` only:
+    // deleting a tag and force-updating a tag succeed even when both policies are true!
+    git(&r1, &home, &["config", "receive.denyDeletes", "true"]);
+    git(&r1, &home, &["config", "receive.denyNonFastForwards", "true"]);
+    git(&w1, &home, &["push", "-q", "--force", "origin", &format!("{c2}:refs/tags/v1")]);
+    git(&w1, &home, &["push", "-q", "origin", ":refs/tags/v1"]);
+    bridge_ok(&home, &["verify", r1.to_str().unwrap(), r2.to_str().unwrap()]);
+
+    // 3. Delayed Push 1 `post-receive` (`c1 -> c2`) must NOT wipe Push 2's (`c2 -> c3`) pending journal!
+    fs::write(w1.join("a.txt"), "three\n").unwrap();
+    git(&w1, &home, &["add", "."]);
+    git(&w1, &home, &["commit", "-q", "-m", "c3"]);
+    let c3 = git(&w1, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    let pending_path = r1.join("bolt-bridge.pending");
+    fs::write(&pending_path, format!("sha1\t{c2}\t{c3}\trefs/heads/main\n")).unwrap();
+    let mut pr1 = Command::new(env!("CARGO_BIN_EXE_bolt-bridge"))
+        .current_dir(&r1)
+        .env("HOME", &home)
+        .env("GIT_DIR", &r1)
+        .args(["hook", "post-receive", "--peer", r2.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pr1.stdin.take().unwrap().write_all(format!("{c1} {c2} refs/heads/main\n").as_bytes()).unwrap();
+    let pr1_out = pr1.wait_with_output().unwrap();
+    assert!(pr1_out.status.success(), "post-receive failed: {}", String::from_utf8_lossy(&pr1_out.stderr));
+    let still_pending = fs::read_to_string(&pending_path).unwrap();
+    assert!(still_pending.contains(&c3), "delayed Push 1 post-receive erased Push 2 pending entry: {still_pending}");
+    let _ = fs::remove_file(&pending_path);
+
+    // 4. Concurrent ref creates pointing to the SAME unindexed commit `c_new` must NOT cancel out in post-receive!
+    let blob_n = git_in(&r1, &home, &["hash-object", "-w", "--stdin"], b"conc\n").trim().to_owned();
+    let tree_n = git_in(&r1, &home, &["mktree"], format!("100644 blob {blob_n}\tconc.txt\n").as_bytes()).trim().to_owned();
+    let c_new = git_in(
+        &r1,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {tree_n}\nparent {c2}\nauthor A <a@b> 99 +0000\ncommitter A <a@b> 99 +0000\n\nconcurrent-create\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    let idx_before = git(&r1, &home, &["rev-parse", "refs/bolt/index"]).trim().to_owned();
+    git(&r1, &home, &["update-ref", "refs/heads/br-a", &c_new]);
+    git(&r1, &home, &["update-ref", "refs/heads/br-b", &c_new]);
+    let zero = "0".repeat(40);
+    let mut pr2 = Command::new(env!("CARGO_BIN_EXE_bolt-bridge"))
+        .current_dir(&r1)
+        .env("HOME", &home)
+        .env("GIT_DIR", &r1)
+        .args(["hook", "post-receive", "--peer", r2.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pr2.stdin.take().unwrap().write_all(format!("{zero} {c_new} refs/heads/br-a\n").as_bytes()).unwrap();
+    let pr2_out = pr2.wait_with_output().unwrap();
+    assert!(pr2_out.status.success(), "post-receive failed: {}", String::from_utf8_lossy(&pr2_out.stderr));
+    let idx_after = git(&r1, &home, &["rev-parse", "refs/bolt/index"]).trim().to_owned();
+    assert_ne!(idx_before, idx_after, "concurrent ref create must still update refs/bolt/index with the shared unindexed commit");
+
+    // 5. Failed `init-pair` (e.g. repo containing a submodule) must roll back newly installed hooks!
+    let sub_src = td.path().join("sub-fail.git");
+    let sub_dst = td.path().join("sub-fail-dst.git");
+    fs::create_dir_all(&sub_src).unwrap();
+    git(&sub_src, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
+    let sub_tree = git_in(&sub_src, &home, &["mktree"], format!("160000 commit {}\tsub\n", "a".repeat(40)).as_bytes()).trim().to_owned();
+    let sub_c = git_in(
+        &sub_src,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {sub_tree}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nsub\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    git(&sub_src, &home, &["update-ref", "refs/heads/main", &sub_c]);
+    let init_fail = bridge(&home, &["init-pair", sub_src.to_str().unwrap(), sub_dst.to_str().unwrap()]);
+    assert_eq!(init_fail.status.code(), Some(1));
+    assert!(!sub_src.join("hooks/pre-receive").exists(), "failed init-pair must roll back newly installed hooks");
+    assert!(!sub_src.join("hooks/post-receive").exists(), "failed init-pair must roll back newly installed hooks");
 }

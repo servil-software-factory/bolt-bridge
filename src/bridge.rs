@@ -238,11 +238,22 @@ impl PendingJournal {
     }
 
     fn record_batch(&mut self, origin: ObjectFormat, updates: &[RefUpdate]) -> Result<(), BridgeError> {
+        let incoming: HashSet<&str> = updates.iter().map(|u| u.refname.as_str()).collect();
+        self.entries.retain(|e| !incoming.contains(e.refname.as_str()));
         for u in updates {
-            self.entries.retain(|e| e.refname != u.refname);
             self.entries.push(PendingEntry { origin, old_oid: u.old_oid, new_oid: u.new_oid, refname: u.refname.clone() });
         }
         self.save()
+    }
+
+    fn clear_matching(&mut self, origin: ObjectFormat, updates: &[RefUpdate]) -> Result<(), BridgeError> {
+        let before = self.entries.len();
+        let done: HashSet<(&str, Option<GitOid>, Option<GitOid>)> = updates.iter().map(|u| (u.refname.as_str(), u.old_oid, u.new_oid)).collect();
+        self.entries.retain(|e| !(e.origin == origin && done.contains(&(e.refname.as_str(), e.old_oid, e.new_oid))));
+        if self.entries.len() != before {
+            self.save()?;
+        }
+        Ok(())
     }
 
     fn clear_refs<'a>(&mut self, refnames: impl IntoIterator<Item = &'a str>) -> Result<(), BridgeError> {
@@ -1078,8 +1089,9 @@ fn check_receive_policies(pair: &RepoPair, updates: &[RefUpdate]) -> Result<(), 
     let deny_non_ff = config_bool_true(pair.src(), "receive.denyNonFastForwards") || config_bool_true(pair.dst(), "receive.denyNonFastForwards");
 
     for upd in updates {
+        let is_branch = upd.refname.starts_with("refs/heads/");
         if upd.new_oid.is_none() {
-            if deny_deletes {
+            if deny_deletes && is_branch {
                 return Err(BridgeError::general(format!("deletion of {:?} prohibited by receive.denyDeletes", sanitize_for_tty(&upd.refname))));
             }
             if (src_deny_del_cur && src_head.as_deref() == Some(upd.refname.as_str()))
@@ -1091,6 +1103,7 @@ fn check_receive_policies(pair: &RepoPair, updates: &[RefUpdate]) -> Result<(), 
                 )));
             }
         } else if deny_non_ff
+            && is_branch
             && let (Some(old_s), Some(new_s)) = (upd.old_oid, upd.new_oid)
             && old_s != new_s
             && !pair.src().is_ancestor(old_s, new_s).unwrap_or(false)
@@ -1180,7 +1193,7 @@ pub fn cmd_post_receive(real_git: &Path, src_dir: &Path, peer_dir: &Path, stdin_
     let _guard = acquire_lock(&pair.default_lock_path())?;
     let updates = parse_hook_lines(stdin_text, pair.src().fmt())?;
     let mut journal = PendingJournal::load(&pair)?;
-    journal.clear_refs(updates.iter().map(|u| u.refname.as_str()))?;
+    journal.clear_matching(pair.src().fmt(), &updates)?;
     update_local_index_for_updates(pair.src(), &updates)
 }
 
@@ -1213,29 +1226,68 @@ fn update_local_index_for_updates(repo: &Repo, updates: &[RefUpdate]) -> Result<
     let mut touched_refs: HashSet<&str> = HashSet::new();
     let mut positives: Vec<GitOid> = Vec::new();
     let mut negatives: Vec<GitOid> = Vec::new();
+    let mut needs_untouched_negatives = false;
     for u in updates {
         if u.refname == INDEX_REF {
             continue;
         }
         touched_refs.insert(u.refname.as_str());
+        let old_is_commit = u.old_oid.is_some_and(&mut is_commit_ish);
+        if let Some(old_oid) = u.old_oid
+            && old_is_commit
+        {
+            negatives.push(old_oid);
+        }
         if let Some(new_oid) = u.new_oid
             && is_commit_ish(new_oid)
         {
             positives.push(new_oid);
-        }
-        if let Some(old_oid) = u.old_oid
-            && is_commit_ish(old_oid)
-        {
-            negatives.push(old_oid);
+            if !old_is_commit {
+                needs_untouched_negatives = true;
+            }
         }
     }
 
     let mut rows = Vec::new();
     if !positives.is_empty() {
-        if existing_v3.is_some() {
-            for (rname, roid) in repo.list_bridged_refs()? {
-                if !touched_refs.contains(rname.as_str()) && is_commit_ish(roid) {
-                    negatives.push(roid);
+        // Only scan untouched refs when a ref was created (or changed from non-commit to commit),
+        // use `for-each-ref` metadata (zero blob reads!), and ONLY pass an untouched commit as
+        // `--not` if it is ALREADY indexed in `existing_v3` so concurrent ref creates can never
+        // cancel each other out before either post-receive indexes the shared commit!
+        if needs_untouched_negatives && let Some(v3_idx) = existing_v3 {
+            let out = repo
+                .run(&["for-each-ref", "--format=%(symref)\t%(objecttype)\t%(objectname)\t%(*objecttype)\t%(*objectname)\t%(refname)", "--", "refs"], None)?;
+            let text = std::str::from_utf8(&out).map_err(|_| BridgeError::general("non-UTF-8 refname in repository (unsupported)"))?;
+            let mut cache = DigestCache::new(repo);
+            let mut seen_commits: HashSet<GitOid> = HashSet::new();
+            for line in text.lines() {
+                let mut parts = line.splitn(6, '\t');
+                let sym = parts.next().unwrap_or("");
+                let otype = parts.next().unwrap_or("");
+                let oid_s = parts.next().unwrap_or("");
+                let ptype = parts.next().unwrap_or("");
+                let poid_s = parts.next().unwrap_or("");
+                let rname = parts.next().unwrap_or("");
+                if !sym.is_empty() || rname.is_empty() || is_reserved_bridge_ref(rname) || touched_refs.contains(rname) {
+                    continue;
+                }
+                let commit_hex = if otype == "commit" {
+                    oid_s
+                } else if otype == "tag" && ptype == "commit" {
+                    poid_s
+                } else {
+                    continue;
+                };
+                let Ok(coid) = GitOid::from_hex(commit_hex.trim(), repo.fmt()) else {
+                    continue;
+                };
+                if !seen_commits.insert(coid) {
+                    continue;
+                }
+                if let Some(digest) = cache.lookup(coid, ObjKind::Commit)?
+                    && lookup_index_all(&mut reader, repo.fmt(), v3_idx, digest)?.contains(&coid)
+                {
+                    negatives.push(coid);
                 }
             }
         }
@@ -1360,15 +1412,42 @@ pub fn cmd_init_pair(real_git: &Path, repo_a: &Path, repo_b: &Path, bin_path: &P
     }
 
     // Arm hooks WHILE holding `bolt-bridge.lock` BEFORE syncing so concurrent pushes block on
-    // the lock until sync finishes (eliminating any unbridged push window during initial sync!).
+    // the lock until sync finishes — and automatically roll back newly written hooks if the
+    // initial sync fails (e.g. unsupported submodule), avoiding armed hooks on an unbridged pair!
+    struct HookRollbackGuard {
+        saved: Vec<(PathBuf, Option<Vec<u8>>)>,
+        armed: bool,
+    }
+    impl Drop for HookRollbackGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            for (path, prev) in &self.saved {
+                match prev {
+                    Some(bytes) => {
+                        let _ = atomic_write_executable(path, bytes);
+                    }
+                    None => {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rollback = HookRollbackGuard { saved: Vec::with_capacity(4), armed: true };
     let bin_abs = fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
     for (this_repo, peer_repo) in [(pair.sha1(), pair.sha256()), (pair.sha256(), pair.sha1())] {
         let hooks = this_repo.dir().join("hooks");
         refuse_symlink(&hooks)?;
         fs::create_dir_all(&hooks).map_err(|e| BridgeError::general(format!("create hooks dir: {e}")))?;
         for phase in ["pre-receive", "post-receive"] {
+            let p = hooks.join(phase);
+            let prev = if p.is_file() { fs::read(&p).ok() } else { None };
+            rollback.saved.push((p.clone(), prev));
             let body = hook_script(&bin_abs, phase, peer_repo.dir());
-            atomic_write_executable(&hooks.join(phase), body.as_bytes())?;
+            atomic_write_executable(&p, body.as_bytes())?;
         }
     }
 
@@ -1382,6 +1461,7 @@ pub fn cmd_init_pair(real_git: &Path, repo_a: &Path, repo_b: &Path, bin_path: &P
         }
         _ => {}
     }
+    rollback.armed = false;
 
     Ok((pair.sha1().dir().to_path_buf(), pair.sha256().dir().to_path_buf()))
 }
