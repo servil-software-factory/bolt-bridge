@@ -704,3 +704,396 @@ fn rule2_policy_scope_journal_matching_concurrent_creates_rollback_and_reserved_
     assert!(!sub_src.join("hooks/pre-receive").exists(), "failed init-pair must roll back newly installed hooks");
     assert!(!sub_src.join("hooks/post-receive").exists(), "failed init-pair must roll back newly installed hooks");
 }
+
+#[test]
+fn sync_carries_later_and_ancestor_signatures_and_never_substitutes_unsigned_peer() {
+    let td = TestDir::create("resign-sync");
+    let home = td.home();
+    let src = td.path().join("a.git");
+    let dst = td.path().join("b.git");
+    fs::create_dir_all(&src).unwrap();
+    git(&src, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
+
+    let sig1 = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----";
+    let sig2 = "-----BEGIN SSH SIGNATURE-----\nBBBB\n-----END SSH SIGNATURE-----";
+    let tree = git_in(&src, &home, &["mktree"], b"").trim().to_owned();
+    let c_plain = git_in(
+        &src,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {tree}\nauthor a <a@example.com> 1700000000 +0000\ncommitter a <a@example.com> 1700000000 +0000\n\none\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    let mk_tag = |repo: &std::path::Path, target: &str, msg: &str| {
+        let raw = format!("object {target}\ntype commit\ntag v1\ntagger a <a@example.com> 1700000000 +0000\n\n{msg}\n");
+        let oid = git_in(repo, &home, &["hash-object", "-t", "tag", "-w", "--stdin"], raw.as_bytes()).trim().to_owned();
+        git(repo, &home, &["update-ref", "refs/tags/v1", &oid]);
+        oid
+    };
+    git(&src, &home, &["update-ref", "refs/heads/main", &c_plain]);
+    mk_tag(&src, &c_plain, "release");
+    bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    bridge_ok(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
+
+    // 1. Both commit and tag are signed AFTER the initial sync (same canonical b31!).
+    let c_signed1 = git_in(
+        &src,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!(
+            "tree {tree}\nauthor a <a@example.com> 1700000000 +0000\ncommitter a <a@example.com> 1700000000 +0000\ngpgsig {}\n\none\n",
+            sig1.replace('\n', "\n ")
+        )
+        .as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    git(&src, &home, &["update-ref", "refs/heads/main", &c_signed1]);
+    mk_tag(&src, &c_plain, &format!("release\n{sig1}"));
+
+    // Without `--force`, sync MUST detect non-FF divergence (exit 4) instead of silently exiting 0!
+    let no_force = bridge(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    assert_eq!(no_force.status.code(), Some(4), "sync without --force must refuse overwriting re-signed refs: {}", String::from_utf8_lossy(&no_force.stderr));
+    // Verify MUST catch the unsynced tag signature mismatch (exit 2)!
+    let ver_before = bridge(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    assert_eq!(ver_before.status.code(), Some(2), "verify must catch unsynced tag signature");
+
+    // With `--force`, sync MUST carry BOTH signatures to `b.git`!
+    let synced = bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap(), "--force"]);
+    assert!(synced.contains("synced 2 updated"), "expected 2 updated refs, got: {synced}");
+    let dst_tag = git(&dst, &home, &["cat-file", "tag", "refs/tags/v1"]);
+    let dst_commit = git(&dst, &home, &["cat-file", "commit", "refs/heads/main"]);
+    assert!(dst_tag.contains("gpgsig -----BEGIN SSH SIGNATURE-----"), "dst tag missing relocated gpgsig: {dst_tag}");
+    assert!(dst_commit.contains("gpgsig -----BEGIN SSH SIGNATURE-----"), "dst commit missing gpgsig: {dst_commit}");
+    bridge_ok(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    // Subsequent warm no-op sync MUST be idempotent (`0 updated`).
+    let noop = bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap(), "--force"]);
+    assert!(noop.contains("synced 0 updated"), "expected 0 updated on warm no-op, got: {noop}");
+
+    // 2. Re-sign with a DIFFERENT signature (`sig2`), then strip signature back to unsigned!
+    let c_signed2 = git_in(
+        &src,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!(
+            "tree {tree}\nauthor a <a@example.com> 1700000000 +0000\ncommitter a <a@example.com> 1700000000 +0000\ngpgsig {}\n\none\n",
+            sig2.replace('\n', "\n ")
+        )
+        .as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    git(&src, &home, &["update-ref", "refs/heads/main", &c_signed2]);
+    mk_tag(&src, &c_plain, &format!("release\n{sig2}"));
+    // Delete `bolt-b3/` on both sides to prove raw-object fallback works identically!
+    let _ = fs::remove_dir_all(src.join("bolt-b3"));
+    let _ = fs::remove_dir_all(dst.join("bolt-b3"));
+    let synced2 = bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap(), "--force"]);
+    assert!(synced2.contains("synced 2 updated"), "expected 2 updated refs on re-sign with cleared cache: {synced2}");
+    assert!(git(&dst, &home, &["cat-file", "commit", "refs/heads/main"]).contains("BBBB"));
+    assert!(git(&dst, &home, &["cat-file", "tag", "refs/tags/v1"]).contains("BBBB"));
+
+    // 3. Ancestor re-signing: unsigned child `c2_plain` synced on top of `c_plain`, then rebased onto `c_signed1`
+    // (`c2_rebased`, itself unsigned with identical `b31` to `c2_plain`!).
+    let c2_plain = git_in(
+        &src,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {tree}\nparent {c_plain}\nauthor a <a@example.com> 1700000001 +0000\ncommitter a <a@example.com> 1700000001 +0000\n\nchild\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    let c2_rebased = git_in(
+        &src,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {tree}\nparent {c_signed1}\nauthor a <a@example.com> 1700000001 +0000\ncommitter a <a@example.com> 1700000001 +0000\n\nchild\n")
+            .as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    git(&src, &home, &["update-ref", "refs/heads/main", &c2_plain]);
+    bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap(), "--force"]);
+    assert!(!git(&dst, &home, &["cat-file", "commit", "refs/heads/main~1"]).contains("gpgsig"));
+    git(&src, &home, &["update-ref", "refs/heads/main", &c2_rebased]);
+    let synced_anc = bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap(), "--force"]);
+    assert!(synced_anc.contains("synced 1 updated"), "ancestor re-sign must update child branch: {synced_anc}");
+    assert!(git(&dst, &home, &["cat-file", "commit", "refs/heads/main~1"]).contains("AAAA"), "rebased child's parent on dst must carry ancestor's gpgsig");
+
+    // 4. Hidden index-ambiguity guard: even when `dst`'s `refs/bolt/index` has ONLY `c_plain'` for `b31`,
+    // and `src/bolt-b3/` holds `c_signed1` without `peer_oid` (e.g. legacy upgrade), translating a new branch
+    // rooted at `c_signed1` MUST translate `c_signed1` with `gpgsig` instead of substituting `c_plain'`!
+    let src2 = td.path().join("a2.git");
+    let dst2 = td.path().join("b2.git");
+    fs::create_dir_all(&src2).unwrap();
+    git(&src2, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
+    let t2 = git_in(&src2, &home, &["mktree"], b"").trim().to_owned();
+    let p_plain = git_in(
+        &src2,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {t2}\nauthor a <a@example.com> 1700000000 +0000\ncommitter a <a@example.com> 1700000000 +0000\n\nsolo\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    git(&src2, &home, &["update-ref", "refs/heads/main", &p_plain]);
+    bridge_ok(&home, &["sync", src2.to_str().unwrap(), dst2.to_str().unwrap()]);
+    let p_signed = git_in(
+        &src2,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!(
+            "tree {t2}\nauthor a <a@example.com> 1700000000 +0000\ncommitter a <a@example.com> 1700000000 +0000\ngpgsig {}\n\nsolo\n",
+            sig1.replace('\n', "\n ")
+        )
+        .as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    let p_child = git_in(
+        &src2,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {t2}\nparent {p_signed}\nauthor a <a@example.com> 1700000001 +0000\ncommitter a <a@example.com> 1700000001 +0000\n\nchild\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    git(&src2, &home, &["update-ref", "refs/heads/signed-branch", &p_child]);
+    // Downgrade `src2` `refs/bolt/index` to legacy v2 and drop `bolt-b3` so `upgrade_legacy_src_if_needed`
+    // populates `src2/bolt-b3` with `(p_signed, b31, peer=None)` while `dst2` index has ONLY `[p_plain']`!
+    let _ = fs::remove_dir_all(src2.join("bolt-b3"));
+    let v2_files = td.path().join("v2-idx");
+    fs::create_dir_all(&v2_files).unwrap();
+    for name in git(&src2, &home, &["ls-tree", "--name-only", "refs/bolt/index"]).lines() {
+        let mut raw = git_raw_in(&src2, &home, &["cat-file", "blob", &format!("refs/bolt/index:{name}")], None).stdout;
+        raw[4] = 2;
+        fs::write(v2_files.join(name), raw).unwrap();
+    }
+    let gd = format!("--git-dir={}", src2.display());
+    let wt = format!("--work-tree={}", v2_files.display());
+    git(&src2, &home, &[&gd, &wt, "add", "-A"]);
+    let v2_tree = git(&src2, &home, &["write-tree"]).trim().to_owned();
+    let _ = fs::remove_file(src2.join("index"));
+    let v2_idx = git(&src2, &home, &["-c", "user.name=git-bolt", "-c", "user.email=x@y", "commit-tree", "-m", "v2", &v2_tree]).trim().to_owned();
+    git(&src2, &home, &["update-ref", "refs/bolt/index", &v2_idx]);
+
+    bridge_ok(&home, &["sync", src2.to_str().unwrap(), dst2.to_str().unwrap()]);
+    assert!(
+        git(&dst2, &home, &["cat-file", "commit", "refs/heads/signed-branch~1"]).contains("AAAA"),
+        "resolve_peer_commit must NOT substitute unsigned commit sharing b31 for signed parent!"
+    );
+}
+
+#[test]
+fn verify_and_sync_catch_tampered_tag_message_after_quoted_signature() {
+    let td = TestDir::create("quoted-tag-tamper");
+    let home = td.home();
+    let src = td.path().join("a.git");
+    let dst = td.path().join("c.git");
+    fs::create_dir_all(&src).unwrap();
+    git(&src, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
+
+    let sig = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----";
+    let quote = "-----BEGIN PGP SIGNATURE-----\nquoted\n-----END PGP SIGNATURE-----";
+    let tree = git_in(&src, &home, &["mktree"], b"").trim().to_owned();
+    let c = git_in(
+        &src,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {tree}\nauthor a <a@example.com> 1700000000 +0000\ncommitter a <a@example.com> 1700000000 +0000\n\none\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    git(&src, &home, &["update-ref", "refs/heads/main", &c]);
+    let set_tag = |repo: &std::path::Path, target: &str, msg: &str| {
+        let raw = format!("object {target}\ntype commit\ntag v1\ntagger a <a@example.com> 1700000000 +0000\n\n{msg}\n");
+        let oid = git_in(repo, &home, &["hash-object", "-t", "tag", "-w", "--stdin"], raw.as_bytes()).trim().to_owned();
+        git(repo, &home, &["update-ref", "refs/tags/v1", &oid]);
+    };
+
+    // 1. Signed tag containing a quoted PGP signature followed by `by alice` + real SSH signature.
+    set_tag(&src, &c, &format!("release\n{quote}\nby alice\n{sig}"));
+    bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    bridge_ok(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    // Reverse warm sync `dst -> src` MUST recognize the exact twin as 0 updated (not corrupt `src`!).
+    let rev_noop = bridge_ok(&home, &["sync", dst.to_str().unwrap(), src.to_str().unwrap()]);
+    assert!(rev_noop.contains("synced 0 updated"), "reverse sync must treat synced quoted-armor tag as up to date: {rev_noop}");
+
+    // 2. Mallory modifies `by alice` -> `by mallory` on `dst` (dropping `gpgsig`).
+    let dst_c = git(&dst, &home, &["rev-parse", "refs/tags/v1^{}"]).trim().to_owned();
+    set_tag(&dst, &dst_c, &format!("release\n{quote}\nby mallory"));
+    let ver1 = bridge(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    assert_eq!(ver1.status.code(), Some(2), "verify must catch tampered text after quoted armor (without gpgsig)");
+    // `sync --force` MUST repair `dst` back to `by alice` (even with cleared `bolt-b3/`!).
+    let _ = fs::remove_dir_all(src.join("bolt-b3"));
+    let _ = fs::remove_dir_all(dst.join("bolt-b3"));
+    let repair1 = bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap(), "--force"]);
+    assert!(repair1.contains("synced 1 updated"), "sync --force must repair tampered tag: {repair1}");
+    assert!(git(&dst, &home, &["cat-file", "tag", "refs/tags/v1"]).contains("by alice"));
+    bridge_ok(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
+
+    // 3. Mallory keeps `gpgsig` intact on `dst` and ONLY changes `by alice` -> `by mallory`!
+    let dst_raw = git(&dst, &home, &["cat-file", "tag", "refs/tags/v1"]);
+    let forged = dst_raw.replace("by alice", "by mallory");
+    let forged_oid = git_in(&dst, &home, &["hash-object", "-t", "tag", "-w", "--stdin"], forged.as_bytes()).trim().to_owned();
+    git(&dst, &home, &["update-ref", "refs/tags/v1", &forged_oid]);
+    let ver2 = bridge(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    assert_eq!(ver2.status.code(), Some(2), "verify must catch tampered text after quoted armor even when gpgsig is kept");
+    let repair2 = bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap(), "--force"]);
+    assert!(repair2.contains("synced 1 updated"), "sync --force must repair forged tag: {repair2}");
+    assert!(git(&dst, &home, &["cat-file", "tag", "refs/tags/v1"]).contains("by alice"));
+    bridge_ok(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
+
+    // 4. Unsigned tag containing quoted armor + `by alice`: synced to `dst`, Mallory tampers text inside `dst`'s relocated `gpgsig`.
+    let dst_u = td.path().join("u.git");
+    set_tag(&src, &c, &format!("release\n{quote}\nby alice"));
+    bridge_ok(&home, &["sync", src.to_str().unwrap(), dst_u.to_str().unwrap()]);
+    bridge_ok(&home, &["verify", src.to_str().unwrap(), dst_u.to_str().unwrap()]);
+    let u_forged = git(&dst_u, &home, &["cat-file", "tag", "refs/tags/v1"]).replace("by alice", "by mallory");
+    let u_forged_oid = git_in(&dst_u, &home, &["hash-object", "-t", "tag", "-w", "--stdin"], u_forged.as_bytes()).trim().to_owned();
+    git(&dst_u, &home, &["update-ref", "refs/tags/v1", &u_forged_oid]);
+    let ver3 = bridge(&home, &["verify", src.to_str().unwrap(), dst_u.to_str().unwrap()]);
+    assert_eq!(ver3.status.code(), Some(2), "verify must catch tampered text in relocated unsigned quoted-armor tag");
+    let repair3 = bridge_ok(&home, &["sync", src.to_str().unwrap(), dst_u.to_str().unwrap(), "--force"]);
+    assert!(repair3.contains("synced 1 updated"), "sync --force must repair unsigned quoted-armor tag: {repair3}");
+    bridge_ok(&home, &["verify", src.to_str().unwrap(), dst_u.to_str().unwrap()]);
+}
+
+#[test]
+fn handles_gc_pruned_dst_commit_and_ancestor_stripped_headers_and_17_deep_tag_parity() {
+    let td = TestDir::create("r2-v5-edge-cases");
+    let home = td.home();
+
+    // 1. After deleting a branch on `dst` and running `git gc --prune=now`, stale `bolt-b3` v5 rows
+    //    must NOT prevent re-translating the re-pushed commit or its descendants!
+    let src = td.path().join("gc-src.git");
+    let dst = td.path().join("gc-dst.git");
+    fs::create_dir_all(&src).unwrap();
+    git(&src, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
+    let t = git_in(&src, &home, &["mktree"], b"").trim().to_owned();
+    let c1 = git_in(
+        &src,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {t}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nc1\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    let c2 = git_in(
+        &src,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {t}\nparent {c1}\nauthor A <a@b> 2 +0000\ncommitter A <a@b> 2 +0000\n\nc2\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    git(&src, &home, &["update-ref", "refs/heads/main", &c1]);
+    git(&src, &home, &["update-ref", "refs/heads/ephemeral", &c2]);
+    bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    // Delete `ephemeral` on dst and prune its commit from dst's object store while `bolt-b3/` keeps the v5 row!
+    git(&dst, &home, &["update-ref", "-d", "refs/heads/ephemeral"]);
+    git(&dst, &home, &["update-ref", "-d", "refs/bolt/index"]);
+    git(&dst, &home, &["gc", "--prune=now", "-q"]);
+    let resync = bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    assert!(resync.contains("synced 1 updated"), "re-sync after dst GC must retranslate pruned commit: {resync}");
+    bridge_ok(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
+
+    // 2. Ancestor header-stripping propagation: two identical children whose parents differ ONLY by a
+    //    stripped legacy `bolt-tree` header translate to the same dst commit without exit-2 peer conflict!
+    let s2 = td.path().join("anc-src.git");
+    let d2 = td.path().join("anc-dst.git");
+    fs::create_dir_all(&s2).unwrap();
+    git(&s2, &home, &["init", "--bare", "-q", "-b", "clean", "--object-format=sha1"]);
+    let t2 = git_in(&s2, &home, &["mktree"], b"").trim().to_owned();
+    let p_clean = git_in(
+        &s2,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {t2}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nroot\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    let p_legacy = git_in(
+        &s2,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {t2}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\nbolt-tree {}\n\nroot\n", "0".repeat(64)).as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    let ch_clean = git_in(
+        &s2,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {t2}\nparent {p_clean}\nauthor A <a@b> 2 +0000\ncommitter A <a@b> 2 +0000\n\nchild\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    let ch_legacy = git_in(
+        &s2,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {t2}\nparent {p_legacy}\nauthor A <a@b> 2 +0000\ncommitter A <a@b> 2 +0000\n\nchild\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    git(&s2, &home, &["update-ref", "refs/heads/clean", &ch_clean]);
+    git(&s2, &home, &["update-ref", "refs/heads/legacy", &ch_legacy]);
+    bridge_ok(&home, &["sync", s2.to_str().unwrap(), d2.to_str().unwrap()]);
+    bridge_ok(&home, &["verify", s2.to_str().unwrap(), d2.to_str().unwrap()]);
+    // Also exercise incremental warm sync adding a third identical grandchild under `ch_legacy`!
+    let gc_clean = git_in(
+        &s2,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {t2}\nparent {ch_clean}\nauthor A <a@b> 3 +0000\ncommitter A <a@b> 3 +0000\n\ngrandchild\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    let gc_legacy = git_in(
+        &s2,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {t2}\nparent {ch_legacy}\nauthor A <a@b> 3 +0000\ncommitter A <a@b> 3 +0000\n\ngrandchild\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    git(&s2, &home, &["update-ref", "refs/heads/clean", &gc_clean]);
+    git(&s2, &home, &["update-ref", "refs/heads/legacy", &gc_legacy]);
+    bridge_ok(&home, &["sync", s2.to_str().unwrap(), d2.to_str().unwrap()]);
+    bridge_ok(&home, &["verify", s2.to_str().unwrap(), d2.to_str().unwrap()]);
+
+    // 3. 17 nested annotated tags on both sides MUST fail closed in warm `sync` (`objects_match_compat`),
+    //    matching `verify_ref_pair` (`MAX_TAG_DEPTH = 16`).
+    let mut cur_s = c1.clone();
+    let mut cur_d = git(&dst, &home, &["rev-parse", "refs/heads/main"]).trim().to_owned();
+    for i in 1..=17 {
+        let tgt_type = if i == 1 { "commit" } else { "tag" };
+        cur_s = git_in(
+            &src,
+            &home,
+            &["hash-object", "-t", "tag", "-w", "--stdin"],
+            format!("object {cur_s}\ntype {tgt_type}\ntag deep-{i}\ntagger A <a@b> 1 +0000\n\ndepth {i}\n").as_bytes(),
+        )
+        .trim()
+        .to_owned();
+        cur_d = git_in(
+            &dst,
+            &home,
+            &["hash-object", "-t", "tag", "-w", "--stdin"],
+            format!("object {cur_d}\ntype {tgt_type}\ntag deep-{i}\ntagger A <a@b> 1 +0000\n\ndepth {i}\n").as_bytes(),
+        )
+        .trim()
+        .to_owned();
+    }
+    git(&src, &home, &["update-ref", "refs/tags/too-deep", &cur_s]);
+    git(&dst, &home, &["update-ref", "refs/tags/too-deep", &cur_d]);
+    let deep_sync = bridge(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    assert!(!deep_sync.status.success(), "17 nested tags must fail closed in sync: {}", String::from_utf8_lossy(&deep_sync.stdout));
+    assert!(
+        String::from_utf8_lossy(&deep_sync.stderr).contains("nested annotated tag depth exceeds 16"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&deep_sync.stderr)
+    );
+}

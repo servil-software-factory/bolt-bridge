@@ -22,7 +22,8 @@ Every bridged ref update MUST satisfy four invariants:
   - Legacy v1/v2 `bolt-tree`/`bolt-parent`/`bolt-gitlink` headers are stripped on the opposite side; `bolt-links b31 <src_fmt> ...` headers, and those of `git-bolt` 3 to 5 (`bolt-links blake3-v3 <src_fmt> ...`), get the name of the destination format and the mapped tree and parent OIDs. The digests in them stay as they are. A `bolt-links` header in any other form is left out.
 - **Annotated Tags:**
   - `object <src-oid>` is rewritten to `object <dst-oid>`, supporting commit, tree, blob, and nested tag-of-tag targets up to `MAX_TAG_DEPTH = 16` (failing closed on deeper nesting or cycles).
-  - Signatures follow Git's exact `hash-function-transition.txt` / `object-file-convert.c` conversion: a trailing signature block (`-----BEGIN PGP SIGNATURE-----`, `-----BEGIN PGP MESSAGE-----`, `-----BEGIN SIGNED MESSAGE-----`, or `-----BEGIN SSH SIGNATURE-----`) is relocated into a `gpgsig` header (when converting SHA-1 → SHA-256) or `gpgsig-sha256` header (when converting SHA-256 → SHA-1), while any signature header matching the destination format is restored back onto the tail of the tag body — preserving byte-exact round-trip parity with Git's `extensions.compatObjectFormat` while preserving the tagger, message, and format-independent `Bolt-Tree:` / `Bolt-Commit:` trailers.
+  - Signatures follow Git's exact `hash-function-transition.txt` / `object-file-convert.c` conversion: a trailing signature block (`-----BEGIN PGP SIGNATURE-----`, `-----BEGIN PGP MESSAGE-----`, `-----BEGIN SIGNED MESSAGE-----`, or `-----BEGIN SSH SIGNATURE-----`) is relocated into a `gpgsig` header (when converting SHA-1 → SHA-256) or `gpgsig-sha256` header (when converting SHA-256 → SHA-1), while any signature header matching the destination format is restored back onto the tail of the tag body — preserving byte-exact round-trip parity with Git's `extensions.compatObjectFormat` while preserving the tagger, message (including text after quoted armor markers), and format-independent `Bolt-Tree:` / `Bolt-Commit:` trailers.
+  - Both `sync` and `verify` compare annotated tags pairwise by exact `compatObjectFormat` equivalence (`rewrite_tag_bytes` in either direction plus recursive target parity), and `sync` / `pre-receive` compare commits, trees, blobs, and tags by exact `compatObjectFormat` object equivalence (not `b31` digest equality alone), so commits or tags signed, re-signed, or modified after initial sync are always carried across or rejected cleanly.
 
 ## 3. Storage & Interoperability Formats
 
@@ -30,19 +31,23 @@ Every bridged ref update MUST satisfy four invariants:
 Both repositories publish and incrementally update `refs/bolt/index` in the format of `SPEC.md` §6 of `git-bolt` 6 (`GBIX` v3, `b31`), for `git bolt index lookup` and `git bolt index fetch`. Legacy `git-bolt <= 5` indexes (`GBIX` version `< 3`) are detected by shard header inspection and rebuilt cleanly on the next update; malformed non-`GBIX` shards fail closed with exit code `3`. Direct client pushes to `refs/bolt/*` or `refs/replace/*` (case-insensitive) are **rejected** by `pre-receive` and `sync`; internal `bolt-bridge` updates advance `refs/bolt/index` directly via atomic `git update-ref` transactions and cross-verify every lookup against checksummed `bolt-b3/` shards (or fresh commit verification).
 
 ### 3.2 Checksummed Local Digest Shards (`bolt-b3/<00..ff>`)
-Each 256-way sharded local digest cache (`GitOid -> (ObjKind, 32-byte BLAKE3 digest)`, covering commits, trees, and blobs, sharded by `oid[0]`) uses the `BBRV` v4 binary layout:
+Each 256-way sharded local digest cache (`GitOid -> (ObjKind, 32-byte BLAKE3 digest, optional paired peer GitOid)`, covering commits, trees, blobs, and annotated tags, sharded by `oid[0]`) uses the `BBRV` v5 binary layout (with backward-compatible checksummed read support for `BBRV` v4 shards, upgrading touched shards transparently to v5 on write):
 ```text
 bytes 0..4       : magic      = "BBRV"
-byte  4          : version    = 4
+byte  4          : version    = 5 (readers also accept checksummed v4 shards without peer_oid)
 byte  5          : oid_len    = 20 (SHA-1) or 32 (SHA-256)
 byte  6          : shard_byte = 0x00..=0xff (MUST match filename)
 byte  7          : flags      = 0x00
-bytes 8..(N-32)  : sorted, strictly ascending, unique rows of (oid_len - 1 + 1 + 32) bytes:
-                     [ oid[1..oid_len] ] [ obj_kind (1=commit, 2=tree, 3=blob) ] [ blake3_digest (32 bytes) ]
+bytes 8..(N-32)  : sorted, strictly ascending, unique rows of 84 bytes
+                   (oid_len - 1 + 1 + 32 + peer_oid_len):
+                     [ oid[1..oid_len] ]
+                     [ obj_kind (1=commit, 2=tree, 3=blob, 4=tag) ]
+                     [ blake3_digest (32 bytes) ]
+                     [ peer_oid (32 bytes for SHA-1 repos, 20 bytes for SHA-256 repos; all-zero = unknown) ]
 bytes (N-32)..N  : 32-byte BLAKE3 integrity checksum over bytes 0..(N-32), in key derivation mode
-                   with the context "bolt-bridge digest shard v4"
+                   with the context "bolt-bridge digest shard v5" (or "v4" for legacy v4 shards)
 ```
-Readers refuse symlinks, verify magic/version/oid_len/shard_byte/flags, valid `obj_kind`, stride divisibility, strictly ascending OIDs, and the trailing 32-byte BLAKE3 integrity checksum before trusting any record (failing closed with exit code `3`). Writers perform monotonic union, detect conflicting kind or digest for the same OID (exit code `2`), and commit shards atomically via fsynced sibling temp file + rename + parent directory fsync. Derived `bolt-b3/` stores are purely local caches (integrity-checked against corruption, not a secret MAC); Git objects and refs remain the sole source of truth and `bolt-bridge verify` always verifies raw Git objects strictly uncached.
+Readers refuse symlinks, verify magic/version/oid_len/shard_byte/flags, valid `obj_kind`, stride divisibility, strictly ascending OIDs, and the trailing 32-byte BLAKE3 integrity checksum before trusting any record (failing closed with exit code `3`). Writers perform monotonic union (upgrading unknown `peer_oid` to a verified `peer_oid`), detect conflicting kind, digest, or `peer_oid` for the same OID (exit code `2`), and commit shards atomically via fsynced sibling temp file + rename + parent directory fsync. Derived `bolt-b3/` stores are purely local caches (integrity-checked against corruption, not a secret MAC); Git objects and refs remain the sole source of truth and `bolt-bridge verify` always verifies raw Git objects strictly uncached.
 
 ## 4. Process Exit Codes
 

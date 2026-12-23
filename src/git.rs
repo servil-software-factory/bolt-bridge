@@ -29,6 +29,14 @@ pub struct Repo {
     quarantined: bool,
 }
 
+/// Return the opposite Git hash format (`Sha1 <-> Sha256`).
+pub(crate) const fn opposite_format(fmt: ObjectFormat) -> ObjectFormat {
+    match fmt {
+        ObjectFormat::Sha1 => ObjectFormat::Sha256,
+        ObjectFormat::Sha256 => ObjectFormat::Sha1,
+    }
+}
+
 /// Strip Windows verbatim prefix (`\\?\` or `\\?\UNC\`) emitted by `fs::canonicalize`
 /// so Git for Windows accepts both drive and network-share paths in `--git-dir` and hooks.
 pub(crate) fn strip_windows_verbatim_prefix(s: &str) -> Cow<'_, str> {

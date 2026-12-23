@@ -1,10 +1,11 @@
-//! Crash-only, BLAKE3-checksummed unified local digest store (`bolt-b3/`, `BBRV` v4,
-//! storing `(oid, kind, digest)` so object-kind confusion is unwriteable) with zero-allocation
-//! per-repo shard caching, plus `refs/bolt/index` of `git-bolt` 6 (`SPEC.md` §6) multi-row
-//! lookup and subprocess-free commit builder.
+//! Crash-only, BLAKE3-checksummed unified local digest store (`bolt-b3/`, `BBRV` v5 with
+//! backward-compatible checksummed `BBRV` v4 reads, storing `(oid, kind, digest, peer_oid)`
+//! so object-kind confusion and signed/unsigned twin confusion are unwriteable) with
+//! zero-allocation per-repo shard caching, plus `refs/bolt/index` of `git-bolt` 6
+//! (`SPEC.md` §6) multi-row lookup and subprocess-free commit builder.
 
 use crate::error::BridgeError;
-use crate::git::{BatchReader, RefState, Repo, atomic_write_bytes, refuse_symlink};
+use crate::git::{BatchReader, RefState, Repo, atomic_write_bytes, opposite_format, refuse_symlink};
 use crate::translate::{TreeMode, compute_commit_b3, encode_raw_tree, parse_commit_raw, parse_raw_tree};
 use git_bolt::canonical::hash_with_context;
 use git_bolt::digest::{B3Digest, Digest};
@@ -16,28 +17,32 @@ use std::path::{Path, PathBuf};
 
 pub const STORE_DIR: &str = "bolt-b3";
 const STORE_MAGIC: &[u8; 4] = b"BBRV";
-const STORE_VERSION: u8 = 4;
+const STORE_VERSION_V4: u8 = 4;
+const STORE_VERSION: u8 = 5;
 const STORE_HEADER_LEN: usize = 8;
 const STORE_CHECKSUM_LEN: usize = 32;
-const STORE_CHECKSUM_CTX: &str = "bolt-bridge digest shard v4";
+const STORE_CHECKSUM_CTX_V4: &str = "bolt-bridge digest shard v4";
+const STORE_CHECKSUM_CTX: &str = "bolt-bridge digest shard v5";
 const INDEX_COMMIT_MESSAGE: &str = "\n\ngit-bolt index v3 (b31)\n";
 
 /// Object kind tag persisted alongside every `bolt-b3/` row so cached hits can never
-/// confuse a blob, tree, and commit across modes or callers.
+/// confuse commits, trees, blobs, and annotated tags across modes or callers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(u8)]
 pub enum ObjKind {
     Commit = 1,
     Tree = 2,
     Blob = 3,
+    Tag = 4,
 }
 
 impl ObjKind {
-    const fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            1 => Some(Self::Commit),
-            2 => Some(Self::Tree),
-            3 => Some(Self::Blob),
+    const fn from_byte(b: u8, version: u8) -> Option<Self> {
+        match (b, version) {
+            (1, _) => Some(Self::Commit),
+            (2, _) => Some(Self::Tree),
+            (3, _) => Some(Self::Blob),
+            (4, STORE_VERSION) => Some(Self::Tag),
             _ => None,
         }
     }
@@ -47,52 +52,94 @@ impl ObjKind {
             Self::Commit => "commit",
             Self::Tree => "tree",
             Self::Blob => "blob",
+            Self::Tag => "tag",
         }
     }
 }
 
-fn encode_shard_file(fmt: ObjectFormat, shard: u8, rows: &[(Vec<u8>, ObjKind, B3Digest)]) -> Vec<u8> {
+/// One row written to `<repo>/bolt-b3/<00..ff>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DigestEntry {
+    pub oid: GitOid,
+    pub kind: ObjKind,
+    pub digest: B3Digest,
+    pub peer: Option<GitOid>,
+}
+
+/// One verified row read from `<repo>/bolt-b3/<00..ff>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CachedDigest {
+    pub kind: ObjKind,
+    pub digest: B3Digest,
+    pub peer: Option<GitOid>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ShardRow {
+    tail: Vec<u8>,
+    kind: ObjKind,
+    digest: B3Digest,
+    peer: Option<GitOid>,
+}
+
+const fn shard_stride(fmt: ObjectFormat, version: u8) -> usize {
+    let base = (fmt.oid_len() - 1) + 1 + 32;
+    if version == STORE_VERSION { base + opposite_format(fmt).oid_len() } else { base }
+}
+
+fn encode_shard_file(fmt: ObjectFormat, shard: u8, rows: &[ShardRow]) -> Vec<u8> {
     let tail_len = fmt.oid_len() - 1;
-    let stride = tail_len + 1 + 32;
+    let peer_len = opposite_format(fmt).oid_len();
+    let stride = shard_stride(fmt, STORE_VERSION);
     let mut buf = Vec::with_capacity(STORE_HEADER_LEN + rows.len() * stride + STORE_CHECKSUM_LEN);
     buf.extend_from_slice(STORE_MAGIC);
     buf.push(STORE_VERSION);
     buf.push(fmt.oid_len() as u8);
     buf.push(shard);
     buf.push(0);
-    for &(ref tail, kind, digest) in rows {
-        debug_assert_eq!(tail.len(), tail_len);
-        buf.extend_from_slice(tail);
-        buf.push(kind as u8);
-        buf.extend_from_slice(&digest);
+    for row in rows {
+        debug_assert_eq!(row.tail.len(), tail_len);
+        buf.extend_from_slice(&row.tail);
+        buf.push(row.kind as u8);
+        buf.extend_from_slice(&row.digest);
+        match row.peer {
+            Some(peer) => buf.extend_from_slice(peer.as_bytes()),
+            None => buf.extend(std::iter::repeat_n(0u8, peer_len)),
+        }
     }
     let checksum = hash_with_context(STORE_CHECKSUM_CTX, &buf);
     buf.extend_from_slice(&checksum);
     buf
 }
 
-fn decode_shard_checked<'a>(raw: &'a [u8], fmt: ObjectFormat, shard: u8) -> Result<&'a [u8], BridgeError> {
+fn decode_shard_checked<'a>(raw: &'a [u8], fmt: ObjectFormat, shard: u8) -> Result<(u8, &'a [u8]), BridgeError> {
     if raw.len() < STORE_HEADER_LEN + STORE_CHECKSUM_LEN {
         return Err(BridgeError::corrupt_store(format!("{STORE_DIR} shard {shard:02x}: truncated ({} bytes)", raw.len())));
     }
     let (body, checksum) = raw.split_at(raw.len() - STORE_CHECKSUM_LEN);
-    if &body[0..4] != STORE_MAGIC || body[4] != STORE_VERSION || body[5] != fmt.oid_len() as u8 || body[6] != shard || body[7] != 0 {
+    let version = body[4];
+    let ctx = match version {
+        STORE_VERSION => STORE_CHECKSUM_CTX,
+        STORE_VERSION_V4 => STORE_CHECKSUM_CTX_V4,
+        _ => return Err(BridgeError::corrupt_store(format!("{STORE_DIR} shard {shard:02x}: invalid header"))),
+    };
+    if &body[0..4] != STORE_MAGIC || body[5] != fmt.oid_len() as u8 || body[6] != shard || body[7] != 0 {
         return Err(BridgeError::corrupt_store(format!("{STORE_DIR} shard {shard:02x}: invalid header")));
     }
-    let expected = hash_with_context(STORE_CHECKSUM_CTX, body);
+    let expected = hash_with_context(ctx, body);
     if checksum != expected.as_slice() {
         return Err(BridgeError::corrupt_store(format!("{STORE_DIR} shard {shard:02x}: BLAKE3 checksum mismatch")));
     }
     let payload = &body[STORE_HEADER_LEN..];
     let tail_len = fmt.oid_len() - 1;
-    let stride = tail_len + 1 + 32;
+    let stride = shard_stride(fmt, version);
     if !payload.len().is_multiple_of(stride) {
         return Err(BridgeError::corrupt_store(format!("{STORE_DIR} shard {shard:02x}: payload length {} not divisible by {stride}", payload.len())));
     }
     let mut prev_tail: Option<&[u8]> = None;
     for chunk in payload.chunks_exact(stride) {
         let tail = &chunk[..tail_len];
-        if ObjKind::from_byte(chunk[tail_len]).is_none() {
+        if ObjKind::from_byte(chunk[tail_len], version).is_none() {
             return Err(BridgeError::corrupt_store(format!("{STORE_DIR} shard {shard:02x}: invalid object kind byte {}", chunk[tail_len])));
         }
         if let Some(prev) = prev_tail
@@ -102,13 +149,18 @@ fn decode_shard_checked<'a>(raw: &'a [u8], fmt: ObjectFormat, shard: u8) -> Resu
         }
         prev_tail = Some(tail);
     }
-    Ok(payload)
+    Ok((version, payload))
 }
 
-fn binary_search_payload(payload: &[u8], oid: GitOid) -> Option<(ObjKind, B3Digest)> {
+fn decode_peer_bytes(bytes: &[u8], peer_fmt: ObjectFormat) -> Option<GitOid> {
+    if bytes.iter().all(|&b| b == 0) { None } else { GitOid::from_bytes(bytes, peer_fmt).ok() }
+}
+
+fn binary_search_payload(payload: &[u8], version: u8, oid: GitOid) -> Option<CachedDigest> {
     let tail = &oid.as_bytes()[1..];
     let tail_len = tail.len();
-    let stride = tail_len + 1 + 32;
+    let fmt = oid.format();
+    let stride = shard_stride(fmt, version);
     let count = payload.len() / stride;
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
@@ -119,10 +171,11 @@ fn binary_search_payload(payload: &[u8], oid: GitOid) -> Option<(ObjKind, B3Dige
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
-                let kind = ObjKind::from_byte(payload[base + tail_len])?;
-                let mut d = [0u8; 32];
-                d.copy_from_slice(&payload[base + tail_len + 1..base + stride]);
-                return Some((kind, d));
+                let kind = ObjKind::from_byte(payload[base + tail_len], version)?;
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(&payload[base + tail_len + 1..base + tail_len + 33]);
+                let peer = if version == STORE_VERSION { decode_peer_bytes(&payload[base + tail_len + 33..base + stride], opposite_format(fmt)) } else { None };
+                return Some(CachedDigest { kind, digest, peer });
             }
         }
     }
@@ -134,7 +187,7 @@ fn binary_search_payload(payload: &[u8], oid: GitOid) -> Option<(ObjKind, B3Dige
 pub struct DigestCache {
     dir: PathBuf,
     fmt: ObjectFormat,
-    shards: [Option<Option<Vec<u8>>>; 256],
+    shards: [Option<Option<(u8, Vec<u8>)>>; 256],
 }
 
 impl DigestCache {
@@ -146,7 +199,7 @@ impl DigestCache {
         Self { dir: repo_dir.join(STORE_DIR), fmt, shards: std::array::from_fn(|_| None) }
     }
 
-    pub fn lookup_any(&mut self, oid: GitOid) -> Result<Option<(ObjKind, B3Digest)>, BridgeError> {
+    pub fn lookup_any(&mut self, oid: GitOid) -> Result<Option<CachedDigest>, BridgeError> {
         if oid.format() != self.fmt {
             return Err(BridgeError::corrupt_store(format!("object format mismatch reading {STORE_DIR}")));
         }
@@ -158,35 +211,42 @@ impl DigestCache {
             refuse_symlink(&p)?;
             let loaded = if p.exists() {
                 let raw = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
-                Some(decode_shard_checked(&raw, self.fmt, shard)?.to_vec())
+                let (ver, payload) = decode_shard_checked(&raw, self.fmt, shard)?;
+                Some((ver, payload.to_vec()))
             } else {
                 None
             };
             *slot = Some(loaded);
         }
-        Ok(slot.as_ref().and_then(|opt| opt.as_deref()).and_then(|payload| binary_search_payload(payload, oid)))
+        Ok(slot.as_ref().and_then(|opt| opt.as_ref()).and_then(|(ver, payload)| binary_search_payload(payload, *ver, oid)))
     }
 
     /// Look up `oid`, requiring its persisted object kind to match `expected_kind`
     /// (failing closed with `Verification` on any kind confusion).
-    pub fn lookup(&mut self, oid: GitOid, expected_kind: ObjKind) -> Result<Option<B3Digest>, BridgeError> {
+    pub fn lookup_with_peer(&mut self, oid: GitOid, expected_kind: ObjKind) -> Result<Option<(B3Digest, Option<GitOid>)>, BridgeError> {
         match self.lookup_any(oid)? {
-            Some((kind, digest)) if kind == expected_kind => Ok(Some(digest)),
-            Some((kind, _)) => {
-                Err(BridgeError::verification(format!("expected {} {}, found {} in {STORE_DIR}", expected_kind.as_str(), oid.to_hex(), kind.as_str())))
+            Some(entry) if entry.kind == expected_kind => Ok(Some((entry.digest, entry.peer))),
+            Some(entry) => {
+                Err(BridgeError::verification(format!("expected {} {}, found {} in {STORE_DIR}", expected_kind.as_str(), oid.to_hex(), entry.kind.as_str())))
             }
             None => Ok(None),
         }
     }
+
+    /// Look up `oid`'s canonical digest, requiring its persisted object kind to match `expected_kind`.
+    pub fn lookup(&mut self, oid: GitOid, expected_kind: ObjKind) -> Result<Option<B3Digest>, BridgeError> {
+        Ok(self.lookup_with_peer(oid, expected_kind)?.map(|(d, _)| d))
+    }
 }
 
-/// Crash-only monotonic union into `<repo>/bolt-b3/{00..ff}`: decodes, conflict-checks,
-/// and encodes all dirty shards in memory before writing any shard atomically.
-pub fn save_digest_entries(repo: &Repo, entries: &[(GitOid, ObjKind, B3Digest)]) -> Result<(), BridgeError> {
+/// Crash-only monotonic union into `<repo>/bolt-b3/{00..ff}`: decodes (supporting v4 & v5),
+/// conflict-checks kind/digest/peer_oid, and encodes all dirty shards in v5 format in memory
+/// before writing any shard atomically.
+pub fn save_digest_entries(repo: &Repo, entries: &[DigestEntry]) -> Result<(), BridgeError> {
     save_digest_entries_in(repo.dir(), repo.fmt(), entries)
 }
 
-fn save_digest_entries_in(repo_dir: &Path, fmt: ObjectFormat, entries: &[(GitOid, ObjKind, B3Digest)]) -> Result<(), BridgeError> {
+fn save_digest_entries_in(repo_dir: &Path, fmt: ObjectFormat, entries: &[DigestEntry]) -> Result<(), BridgeError> {
     if entries.is_empty() {
         return Ok(());
     }
@@ -194,15 +254,20 @@ fn save_digest_entries_in(repo_dir: &Path, fmt: ObjectFormat, entries: &[(GitOid
     refuse_symlink(&dir)?;
     fs::create_dir_all(&dir).map_err(|e| BridgeError::general(format!("create {}: {e}", dir.display())))?;
     let tail_len = fmt.oid_len() - 1;
-    let stride = tail_len + 1 + 32;
+    let peer_fmt = opposite_format(fmt);
 
-    let mut by_shard: BTreeMap<u8, Vec<(Vec<u8>, ObjKind, B3Digest)>> = BTreeMap::new();
-    for &(oid, kind, val) in entries {
-        if oid.format() != fmt {
+    let mut by_shard: BTreeMap<u8, Vec<ShardRow>> = BTreeMap::new();
+    for entry in entries {
+        if entry.oid.format() != fmt {
             return Err(BridgeError::corrupt_store(format!("object format mismatch writing {STORE_DIR}")));
         }
-        let b = oid.as_bytes();
-        by_shard.entry(b[0]).or_default().push((b[1..].to_vec(), kind, val));
+        if let Some(peer) = entry.peer
+            && (peer.format() != peer_fmt || peer.as_bytes().iter().all(|&b| b == 0))
+        {
+            return Err(BridgeError::corrupt_store(format!("invalid peer OID writing {STORE_DIR}")));
+        }
+        let b = entry.oid.as_bytes();
+        by_shard.entry(b[0]).or_default().push(ShardRow { tail: b[1..].to_vec(), kind: entry.kind, digest: entry.digest, peer: entry.peer });
     }
 
     let mut ready_writes: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(by_shard.len());
@@ -212,28 +277,41 @@ fn save_digest_entries_in(repo_dir: &Path, fmt: ObjectFormat, entries: &[(GitOid
         let mut merged = added.clone();
         if p.exists() {
             let prev = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
-            let payload = decode_shard_checked(&prev, fmt, shard)?;
+            let (ver, payload) = decode_shard_checked(&prev, fmt, shard)?;
+            let stride = shard_stride(fmt, ver);
             for chunk in payload.chunks_exact(stride) {
-                let kind = ObjKind::from_byte(chunk[tail_len]).ok_or_else(|| BridgeError::corrupt_store("invalid kind"))?;
-                let mut d = [0u8; 32];
-                d.copy_from_slice(&chunk[tail_len + 1..]);
-                merged.push((chunk[..tail_len].to_vec(), kind, d));
+                let kind = ObjKind::from_byte(chunk[tail_len], ver).ok_or_else(|| BridgeError::corrupt_store("invalid kind"))?;
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(&chunk[tail_len + 1..tail_len + 33]);
+                let peer = if ver == STORE_VERSION { decode_peer_bytes(&chunk[tail_len + 33..], peer_fmt) } else { None };
+                merged.push(ShardRow { tail: chunk[..tail_len].to_vec(), kind, digest, peer });
             }
         }
-        merged.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
-        let mut deduped: Vec<(Vec<u8>, ObjKind, B3Digest)> = Vec::with_capacity(merged.len());
+        merged.sort_unstable_by(|a, b| a.tail.cmp(&b.tail).then_with(|| a.kind.cmp(&b.kind)).then_with(|| a.digest.cmp(&b.digest)));
+        let mut deduped: Vec<ShardRow> = Vec::with_capacity(merged.len());
         for row in merged {
-            if let Some(last) = deduped.last()
-                && last.0 == row.0
+            if let Some(last) = deduped.last_mut()
+                && last.tail == row.tail
             {
-                if last.1 != row.1 || last.2 != row.2 {
+                if last.kind != row.kind || last.digest != row.digest {
                     return Err(BridgeError::verification(format!(
                         "{STORE_DIR} shard {shard:02x}: conflicting kind/digest for same Git OID ({}:{} vs {}:{})",
-                        last.1.as_str(),
-                        Digest::new(last.2),
-                        row.1.as_str(),
-                        Digest::new(row.2)
+                        last.kind.as_str(),
+                        Digest::new(last.digest),
+                        row.kind.as_str(),
+                        Digest::new(row.digest)
                     )));
+                }
+                match (last.peer, row.peer) {
+                    (None, Some(p)) => last.peer = Some(p),
+                    (Some(p1), Some(p2)) if p1 != p2 => {
+                        return Err(BridgeError::verification(format!(
+                            "{STORE_DIR} shard {shard:02x}: conflicting peer OID ({} vs {})",
+                            p1.to_hex(),
+                            p2.to_hex()
+                        )));
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -254,7 +332,6 @@ pub fn count_digest_entries(repo: &Repo) -> Result<(usize, usize), BridgeError> 
     if !dir.exists() {
         return Ok((0, 0));
     }
-    let stride = (repo.fmt().oid_len() - 1) + 1 + 32;
     let (mut shards, mut rows) = (0usize, 0usize);
     for shard in 0u8..=255 {
         let p = dir.join(format!("{shard:02x}"));
@@ -263,7 +340,8 @@ pub fn count_digest_entries(repo: &Repo) -> Result<(usize, usize), BridgeError> 
             continue;
         }
         let raw = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
-        let payload = decode_shard_checked(&raw, repo.fmt(), shard)?;
+        let (ver, payload) = decode_shard_checked(&raw, repo.fmt(), shard)?;
+        let stride = shard_stride(repo.fmt(), ver);
         shards += 1;
         rows += payload.len() / stride;
     }
@@ -470,15 +548,37 @@ mod tests {
 
         let o1 = GitOid::from_hex(&"ab".repeat(20), ObjectFormat::Sha1).unwrap();
         let o2 = GitOid::from_hex(&format!("ab{}", "cd".repeat(19)), ObjectFormat::Sha1).unwrap();
-        let (h1, h2) = ([0x11; 32], [0x22; 32]);
-        save_digest_entries_in(&base, ObjectFormat::Sha1, &[(o2, ObjKind::Blob, h2), (o1, ObjKind::Commit, h1)]).unwrap();
+        let o3 = GitOid::from_hex(&format!("ab{}", "ef".repeat(19)), ObjectFormat::Sha1).unwrap();
+        let p1 = GitOid::from_hex(&"11".repeat(32), ObjectFormat::Sha256).unwrap();
+        let p1_alt = GitOid::from_hex(&"22".repeat(32), ObjectFormat::Sha256).unwrap();
+        let p3 = GitOid::from_hex(&"33".repeat(32), ObjectFormat::Sha256).unwrap();
+        let (h1, h2, h3) = ([0x11; 32], [0x22; 32], [0x33; 32]);
+        save_digest_entries_in(
+            &base,
+            ObjectFormat::Sha1,
+            &[
+                DigestEntry { oid: o2, kind: ObjKind::Blob, digest: h2, peer: None },
+                DigestEntry { oid: o1, kind: ObjKind::Commit, digest: h1, peer: None },
+                DigestEntry { oid: o3, kind: ObjKind::Tag, digest: h3, peer: Some(p3) },
+            ],
+        )
+        .unwrap();
         let mut cache = DigestCache::for_dir(&base, ObjectFormat::Sha1);
-        assert_eq!(cache.lookup(o1, ObjKind::Commit).unwrap(), Some(h1));
+        assert_eq!(cache.lookup_with_peer(o1, ObjKind::Commit).unwrap(), Some((h1, None)));
         assert_eq!(cache.lookup(o2, ObjKind::Blob).unwrap(), Some(h2));
+        assert_eq!(cache.lookup_with_peer(o3, ObjKind::Tag).unwrap(), Some((h3, Some(p3))));
         // Object-kind mismatch fails closed with Verification (exit 2)!
         assert_eq!(cache.lookup(o2, ObjKind::Tree).unwrap_err().kind(), crate::error::ErrorKind::Verification);
 
-        let err = save_digest_entries_in(&base, ObjectFormat::Sha1, &[(o1, ObjKind::Commit, [0x99; 32])]).unwrap_err();
+        // Monotonic upgrade `peer: None -> Some(p1)` succeeds, while conflicting `peer` fails closed!
+        save_digest_entries_in(&base, ObjectFormat::Sha1, &[DigestEntry { oid: o1, kind: ObjKind::Commit, digest: h1, peer: Some(p1) }]).unwrap();
+        assert_eq!(DigestCache::for_dir(&base, ObjectFormat::Sha1).lookup_with_peer(o1, ObjKind::Commit).unwrap(), Some((h1, Some(p1))));
+        let peer_err =
+            save_digest_entries_in(&base, ObjectFormat::Sha1, &[DigestEntry { oid: o1, kind: ObjKind::Commit, digest: h1, peer: Some(p1_alt) }]).unwrap_err();
+        assert_eq!(peer_err.kind(), crate::error::ErrorKind::Verification);
+
+        let err =
+            save_digest_entries_in(&base, ObjectFormat::Sha1, &[DigestEntry { oid: o1, kind: ObjKind::Commit, digest: [0x99; 32], peer: None }]).unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Verification);
 
         let shard_path = base.join("bolt-b3/ab");
@@ -492,6 +592,24 @@ mod tests {
         bad_ver[4] = 1;
         fs::write(&shard_path, &bad_ver).unwrap();
         assert_eq!(DigestCache::for_dir(&base, ObjectFormat::Sha1).lookup(o1, ObjKind::Commit).unwrap_err().kind(), crate::error::ErrorKind::CorruptStore);
+
+        // Valid BBRV v4 shard reads cleanly with `peer: None`, and upgrades transparently to v5 on write.
+        let mut v4_buf = Vec::new();
+        v4_buf.extend_from_slice(STORE_MAGIC);
+        v4_buf.push(STORE_VERSION_V4);
+        v4_buf.push(20);
+        v4_buf.push(0xab);
+        v4_buf.push(0);
+        v4_buf.extend_from_slice(&o1.as_bytes()[1..]);
+        v4_buf.push(ObjKind::Commit as u8);
+        v4_buf.extend_from_slice(&h1);
+        let v4_ck = hash_with_context(STORE_CHECKSUM_CTX_V4, &v4_buf);
+        v4_buf.extend_from_slice(&v4_ck);
+        fs::write(&shard_path, &v4_buf).unwrap();
+        assert_eq!(DigestCache::for_dir(&base, ObjectFormat::Sha1).lookup_with_peer(o1, ObjKind::Commit).unwrap(), Some((h1, None)));
+        save_digest_entries_in(&base, ObjectFormat::Sha1, &[DigestEntry { oid: o1, kind: ObjKind::Commit, digest: h1, peer: Some(p1) }]).unwrap();
+        assert_eq!(DigestCache::for_dir(&base, ObjectFormat::Sha1).lookup_with_peer(o1, ObjKind::Commit).unwrap(), Some((h1, Some(p1))));
+        assert_eq!(fs::read(&shard_path).unwrap()[4], STORE_VERSION);
 
         let _ = fs::remove_dir_all(&base);
     }

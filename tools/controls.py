@@ -42,8 +42,8 @@ CONTROLS = [
     (
         "digest_shard_conflicting_digest_rejected",
         "src/store.rs",
-        "                if last.1 != row.1 || last.2 != row.2 {",
-        "                if false && (last.1 != row.1 || last.2 != row.2) {",
+        "                if last.kind != row.kind || last.digest != row.digest {",
+        "                if false && (last.kind != row.kind || last.digest != row.digest) {",
         ("lib", "store::tests::digest_shard_roundtrip_conflict_kind_and_tamper_detection"),
     ),
     (
@@ -63,8 +63,8 @@ CONTROLS = [
     (
         "verify_parity_catches_tampered_annotated_tag",
         "src/bridge.rs",
-        "                let meta_h = Digest::new(hash_file(&meta));",
-        '                let meta_h = "bypassed";',
+        "        if !tags_match_compat(&p1, &raw1, v1.repo().fmt(), &p2, &raw2, v2.repo().fmt()) {",
+        "        if false && !tags_match_compat(&p1, &raw1, v1.repo().fmt(), &p2, &raw2, v2.repo().fmt()) {",
         ("tags_and_submodules", "corrupt_digest_store_and_verify_divergence_including_non_commit_refs_fail_closed"),
     ),
     (
@@ -126,8 +126,8 @@ CONTROLS = [
     (
         "index_lookup_cross_verified_against_bolt_b3",
         "src/bridge.rs",
-        "        if of_peer != digest {",
-        "        if false && of_peer != digest {",
+        '                if of_peer != digest {\n                    return Err(BridgeError::verification(format!(\n                        "refs/bolt/index says that {} has {}, but it has {}",',
+        '                if false && of_peer != digest {\n                    return Err(BridgeError::verification(format!(\n                        "refs/bolt/index says that {} has {}, but it has {}",',
         ("audit_regressions", "rejects_poisoned_refs_bolt_index_via_bolt_b3_cross_check"),
     ),
     (
@@ -196,8 +196,8 @@ CONTROLS = [
     (
         "digest_shard_object_kind_enforced",
         "src/store.rs",
-        "            Some((kind, digest)) if kind == expected_kind => Ok(Some(digest)),",
-        "            Some((kind, digest)) if true || kind == expected_kind => Ok(Some(digest)),",
+        "            Some(entry) if entry.kind == expected_kind => Ok(Some((entry.digest, entry.peer))),",
+        "            Some(entry) if true || entry.kind == expected_kind => Ok(Some((entry.digest, entry.peer))),",
         ("lib", "store::tests::digest_shard_roundtrip_conflict_kind_and_tamper_detection"),
     ),
     (
@@ -206,6 +206,27 @@ CONTROLS = [
         '        if hash_git_object(src.format(), "commit", src_raw) != src || hash_git_object(dst.format(), "commit", dst_raw) != dst {',
         '        if false && (hash_git_object(src.format(), "commit", src_raw) != src || hash_git_object(dst.format(), "commit", dst_raw) != dst) {',
         ("lib", "translate::tests::verified_commit_rejects_same_format_and_parent_mismatch"),
+    ),
+    (
+        "sync_checks_exact_commit_compat_not_b31_only",
+        "src/bridge.rs",
+        "                    let (fwd_ok, rev_ok) = commits_own_bytes_match_compat(&sp, &sraw, src_fmt, &dp, &draw, dst_fmt, &s_mts, &d_mts)?;\n                    if !fwd_ok && !rev_ok {\n                        mark_mismatch(&mut self.mismatch_pairs, &nodes, node_idx);\n                        return Ok(false);\n                    }",
+        "                    let (fwd_ok, rev_ok) = (true, true);\n                    let _ = (&s_mts, &d_mts);",
+        ("audit_regressions", "sync_carries_later_and_ancestor_signatures_and_never_substitutes_unsigned_peer"),
+    ),
+    (
+        "resolve_peer_commit_checks_exact_compat_twin",
+        "src/bridge.rs",
+        "                if self.objects_match_compat(src_oid, peer_oid)? {",
+        "                if true || self.objects_match_compat(src_oid, peer_oid)? {",
+        ("audit_regressions", "sync_carries_later_and_ancestor_signatures_and_never_substitutes_unsigned_peer"),
+    ),
+    (
+        "verify_catches_quoted_armor_tag_tampering",
+        "src/translate.rs",
+        "    (rewrite_tag_bytes(p1, p2.target, fmt1, fmt2) == raw2, rewrite_tag_bytes(p2, p1.target, fmt2, fmt1) == raw1)",
+        "    (true, true)",
+        ("audit_regressions", "verify_and_sync_catch_tampered_tag_message_after_quoted_signature"),
     ),
 ]
 

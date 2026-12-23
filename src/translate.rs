@@ -9,7 +9,7 @@
 
 use crate::error::BridgeError;
 use crate::git::{BatchReader, hash_git_object};
-use crate::store::{DigestCache, ObjKind};
+use crate::store::{DigestCache, DigestEntry, ObjKind};
 use git_bolt::canonical::{GIT_TAG_SIG_MARKERS, Target, canonical_commit, canonical_tree, canonicalize_mode, hash_commit, hash_directory, hash_file};
 use git_bolt::digest::{B3Digest, Digest, Format};
 use git_bolt::git::{GitOid, ObjectFormat};
@@ -320,6 +320,9 @@ where
     Err(BridgeError::general(format!("nested annotated tag depth exceeds {MAX_TAG_DEPTH}")))
 }
 
+/// Rewrite a commit across object formats matching Git's `extensions.compatObjectFormat`.
+/// Returns `(rewritten_bytes, roundtrip_exact)` where `roundtrip_exact` is `true` iff no
+/// legacy/unrecognized `bolt-*` header was dropped and every `mergetag` round-trips byte-exact.
 pub fn rewrite_commit_bytes<F>(
     parsed: &ParsedCommit,
     dst_tree: GitOid,
@@ -327,15 +330,17 @@ pub fn rewrite_commit_bytes<F>(
     src_fmt: ObjectFormat,
     dst_fmt: ObjectFormat,
     mut resolve_mergetag_target: F,
-) -> Result<Vec<u8>, BridgeError>
+) -> Result<(Vec<u8>, bool), BridgeError>
 where
     F: FnMut(GitOid, &str) -> Result<GitOid, BridgeError>,
 {
     let mut out = Vec::with_capacity(parsed.body.len() + 512);
     let mut p_idx = 0usize;
     let mut first = true;
+    let mut roundtrip_exact = true;
     for (k, v) in &parsed.headers {
         if k == "bolt-tree" || k == "bolt-parent" || k == "bolt-gitlink" {
+            roundtrip_exact = false;
             continue;
         }
         if k == "bolt-links" {
@@ -345,6 +350,8 @@ where
                 }
                 first = false;
                 out.extend_from_slice(translated.as_bytes());
+            } else {
+                roundtrip_exact = false;
             }
             continue;
         }
@@ -371,6 +378,12 @@ where
                 resolve_mergetag_target(emb_parsed.target, &emb_parsed.target_type)?
             };
             let rewritten_tag = rewrite_tag_bytes(&emb_parsed, dst_emb_target, src_fmt, dst_fmt);
+            if roundtrip_exact {
+                let dst_emb_parsed = parse_tag_raw(&rewritten_tag, dst_fmt)?;
+                if !tag_roundtrips(&emb_parsed, &emb_raw, src_fmt, &dst_emb_parsed, dst_fmt) {
+                    roundtrip_exact = false;
+                }
+            }
             fold_git_header("mergetag", &rewritten_tag, &mut out);
         } else {
             out.extend_from_slice(k.as_bytes());
@@ -379,7 +392,53 @@ where
         }
     }
     out.extend_from_slice(&parsed.body);
-    Ok(out)
+    Ok((out, roundtrip_exact))
+}
+
+/// Check whether two commits' own bytes (headers, `gpgsig*`, `mergetag`, `bolt-links`, message)
+/// are exact `compatObjectFormat` twins assuming their trees, parents, and `mergetag` targets match.
+/// Returns `(fwd_matches, rev_matches)` where `fwd_matches` means `fmt1 -> fmt2` yields `raw2`
+/// and `rev_matches` means `fmt2 -> fmt1` yields `raw1`.
+#[allow(clippy::too_many_arguments)]
+pub fn commits_own_bytes_match_compat(
+    p1: &ParsedCommit,
+    raw1: &[u8],
+    fmt1: ObjectFormat,
+    p2: &ParsedCommit,
+    raw2: &[u8],
+    fmt2: ObjectFormat,
+    mt1: &[(GitOid, String)],
+    mt2: &[(GitOid, String)],
+) -> Result<(bool, bool), BridgeError> {
+    if fmt1 == fmt2 || p1.parents.len() != p2.parents.len() || mt1.len() != mt2.len() {
+        return Ok((false, false));
+    }
+    let mut fwd_mt: HashMap<(GitOid, &str), GitOid> = HashMap::with_capacity(mt1.len());
+    let mut rev_mt: HashMap<(GitOid, &str), GitOid> = HashMap::with_capacity(mt2.len());
+    for ((o1, t1), (o2, t2)) in mt1.iter().zip(mt2.iter()) {
+        if t1 != t2 {
+            return Ok((false, false));
+        }
+        if let Some(&prev) = fwd_mt.get(&(*o1, t1.as_str()))
+            && prev != *o2
+        {
+            return Ok((false, false));
+        }
+        if let Some(&prev) = rev_mt.get(&(*o2, t2.as_str()))
+            && prev != *o1
+        {
+            return Ok((false, false));
+        }
+        fwd_mt.insert((*o1, t1.as_str()), *o2);
+        rev_mt.insert((*o2, t2.as_str()), *o1);
+    }
+    let (fwd, _) = rewrite_commit_bytes(p1, p2.tree, &p2.parents, fmt1, fmt2, |target, kind| {
+        fwd_mt.get(&(target, kind)).copied().ok_or_else(|| BridgeError::general("missing mergetag mapping"))
+    })?;
+    let (rev, _) = rewrite_commit_bytes(p2, p1.tree, &p1.parents, fmt2, fmt1, |target, kind| {
+        rev_mt.get(&(target, kind)).copied().ok_or_else(|| BridgeError::general("missing mergetag mapping"))
+    })?;
+    Ok((fwd == raw2, rev == raw1))
 }
 
 fn translate_bolt_links(
@@ -469,23 +528,6 @@ fn split_git_tag_signature(msg_body: &[u8]) -> (&[u8], Option<&[u8]>) {
     }
 }
 
-/// Truncate a tag body (bytes after `\n\n`) at the **first** Git signature armor line
-/// for format-independent canonical tag comparison (matching `SPEC-v3` `mergetag` rules).
-fn strip_canonical_tag_signature(msg_body: &[u8]) -> &[u8] {
-    let mut pos = 0usize;
-    while pos < msg_body.len() {
-        let tail = &msg_body[pos..];
-        if GIT_TAG_SIG_MARKERS.iter().any(|m| tail.starts_with(m)) {
-            return &msg_body[..pos];
-        }
-        match tail.iter().position(|&b| b == b'\n') {
-            Some(nl) => pos += nl + 1,
-            None => break,
-        }
-    }
-    msg_body
-}
-
 const fn sig_header_for_format(fmt: ObjectFormat) -> &'static str {
     match fmt {
         ObjectFormat::Sha1 => "gpgsig",
@@ -553,31 +595,28 @@ pub fn rewrite_tag_bytes(parsed: &ParsedTag, dst_target: GitOid, src_fmt: Object
     out
 }
 
-/// Format-independent, signature-free canonical tag metadata bytes for parity
-/// verification (`tags_canonically_equal` and `canonical_object_digest`):
-/// omits `object`, `gpgsig`, `gpgsig-sha256`, and any trailing Git tag signature.
-pub fn canonical_tag_metadata_bytes(parsed: &ParsedTag) -> Vec<u8> {
-    let mut out = Vec::with_capacity(parsed.body.len() + 256);
-    let mut first = true;
-    for (k, v) in &parsed.headers {
-        if k == "object" || k == "gpgsig" || k == "gpgsig-sha256" {
-            continue;
-        }
-        if !first {
-            out.push(b'\n');
-        }
-        first = false;
-        out.extend_from_slice(k.as_bytes());
-        out.push(b' ');
-        out.extend_from_slice(v);
+/// Check whether rewriting `dst_parsed` back from `dst_fmt` to `src_fmt` recovers `raw_src`
+/// byte-for-byte. (Only false for edge cases like a signed tag whose message also contains a
+/// quoted armor marker, where Git's syntactic `parse_signature` is one-way from the signed side.)
+pub fn tag_roundtrips(p_src: &ParsedTag, raw_src: &[u8], src_fmt: ObjectFormat, dst_parsed: &ParsedTag, dst_fmt: ObjectFormat) -> bool {
+    rewrite_tag_bytes(dst_parsed, p_src.target, dst_fmt, src_fmt) == raw_src
+}
+
+/// Directional pairwise exact Git `compatObjectFormat` tag check: returns `(fwd_matches, rev_matches)`
+/// where `fwd_matches` means `fmt1 -> fmt2` yields `raw2` and `rev_matches` means `fmt2 -> fmt1` yields `raw1`.
+pub fn tags_match_compat_dir(p1: &ParsedTag, raw1: &[u8], fmt1: ObjectFormat, p2: &ParsedTag, raw2: &[u8], fmt2: ObjectFormat) -> (bool, bool) {
+    if fmt1 == fmt2 || p1.target_type != p2.target_type {
+        return (false, false);
     }
-    if let Some(msg_part) = parsed.body.strip_prefix(b"\n\n") {
-        out.extend_from_slice(b"\n\n");
-        out.extend_from_slice(strip_canonical_tag_signature(msg_part));
-    } else {
-        out.extend_from_slice(&parsed.body);
-    }
-    out
+    (rewrite_tag_bytes(p1, p2.target, fmt1, fmt2) == raw2, rewrite_tag_bytes(p2, p1.target, fmt2, fmt1) == raw1)
+}
+
+/// Pairwise exact Git `compatObjectFormat` tag check: verifies that all headers, tagger,
+/// message bytes (including text after quoted armor markers), and signatures match in at
+/// least one translation direction (`fmt1 -> fmt2` or `fmt2 -> fmt1`), given paired targets.
+pub fn tags_match_compat(p1: &ParsedTag, raw1: &[u8], fmt1: ObjectFormat, p2: &ParsedTag, raw2: &[u8], fmt2: ObjectFormat) -> bool {
+    let (fwd, rev) = tags_match_compat_dir(p1, raw1, fmt1, p2, raw2, fmt2);
+    fwd || rev
 }
 
 /// Compute the canonical `git-bolt` 6 directory BLAKE3 digest for `entries` paired with `targets`.
@@ -598,7 +637,7 @@ pub fn compute_tree_b3(
     root_tree_oid: GitOid,
     blob_b3: &mut HashMap<GitOid, B3Digest>,
     tree_b3: &mut HashMap<GitOid, B3Digest>,
-    mut disk_cache: Option<(&mut DigestCache, &mut Vec<(GitOid, ObjKind, B3Digest)>)>,
+    mut disk_cache: Option<(&mut DigestCache, &mut Vec<DigestEntry>)>,
 ) -> Result<B3Digest, BridgeError> {
     if let Some(&d) = tree_b3.get(&root_tree_oid) {
         return Ok(d);
@@ -678,7 +717,7 @@ pub fn compute_tree_b3(
                     let bd = hash_file(&braw);
                     blob_b3.insert(entry.oid, bd);
                     if let Some((_, ref mut nc)) = disk_cache {
-                        nc.push((entry.oid, ObjKind::Blob, bd));
+                        nc.push(DigestEntry { oid: entry.oid, kind: ObjKind::Blob, digest: bd, peer: None });
                     }
                     bd
                 };
@@ -691,7 +730,7 @@ pub fn compute_tree_b3(
             let d = hash_tree(&done.entries, &done.targets)?;
             tree_b3.insert(done.oid, d);
             if let Some((_, ref mut nc)) = disk_cache {
-                nc.push((done.oid, ObjKind::Tree, d));
+                nc.push(DigestEntry { oid: done.oid, kind: ObjKind::Tree, digest: d, peer: None });
             }
         }
     }
@@ -709,7 +748,7 @@ pub fn compute_commit_b3(
     blob_b3: &mut HashMap<GitOid, B3Digest>,
     tree_b3: &mut HashMap<GitOid, B3Digest>,
     commit_b3: &mut HashMap<GitOid, B3Digest>,
-    mut disk_cache: Option<(&mut DigestCache, &mut Vec<(GitOid, ObjKind, B3Digest)>)>,
+    mut disk_cache: Option<(&mut DigestCache, &mut Vec<DigestEntry>)>,
 ) -> Result<B3Digest, BridgeError> {
     if let Some(&d) = commit_b3.get(&tip_oid) {
         return Ok(d);
@@ -781,7 +820,7 @@ pub fn compute_commit_b3(
         let d = hash_commit(Format::B31, &canonical_commit(Format::B31, &tb3, &p_digests, &raw));
         commit_b3.insert(oid, d);
         if let Some((_, ref mut nc)) = disk_cache {
-            nc.push((oid, ObjKind::Commit, d));
+            nc.push(DigestEntry { oid, kind: ObjKind::Commit, digest: d, peer: None });
         }
     }
     Ok(commit_b3[&tip_oid])
@@ -812,7 +851,28 @@ mod tests {
         let p2 = parse_tag_raw(&raw_sha256, ObjectFormat::Sha256).unwrap();
         let rt_sha1 = rewrite_tag_bytes(&p2, st, ObjectFormat::Sha256, ObjectFormat::Sha1);
         assert_eq!(rt_sha1, raw_sha1.as_bytes(), "SHA-1 -> SHA-256 -> SHA-1 tag roundtrip must be byte-exact");
-        assert_eq!(canonical_tag_metadata_bytes(&p1), canonical_tag_metadata_bytes(&p2));
+        assert!(tags_match_compat(&p1, raw_sha1.as_bytes(), ObjectFormat::Sha1, &p2, &raw_sha256, ObjectFormat::Sha256));
+
+        // Quoted armor followed by text + real signature: exact twin matches, modified post-quote text fails!
+        let quoted_alice = format!(
+            "object {}\ntype commit\ntag v1\ntagger A <a@b> 1 +0000\n\nrelease\n-----BEGIN PGP SIGNATURE-----\nquoted\n-----END PGP SIGNATURE-----\nby alice\n-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n",
+            st.to_hex()
+        );
+        let qa1 = parse_tag_raw(quoted_alice.as_bytes(), ObjectFormat::Sha1).unwrap();
+        let qa256_raw = rewrite_tag_bytes(&qa1, dt, ObjectFormat::Sha1, ObjectFormat::Sha256);
+        let qa256 = parse_tag_raw(&qa256_raw, ObjectFormat::Sha256).unwrap();
+        assert!(tags_match_compat(&qa1, quoted_alice.as_bytes(), ObjectFormat::Sha1, &qa256, &qa256_raw, ObjectFormat::Sha256));
+        assert!(tags_match_compat(&qa256, &qa256_raw, ObjectFormat::Sha256, &qa1, quoted_alice.as_bytes(), ObjectFormat::Sha1));
+        assert!(!tag_roundtrips(&qa1, quoted_alice.as_bytes(), ObjectFormat::Sha1, &qa256, ObjectFormat::Sha256));
+        let tampered_mallory = format!(
+            "object {}\ntype commit\ntag v1\ntagger A <a@b> 1 +0000\n\nrelease\n-----BEGIN PGP SIGNATURE-----\nquoted\n-----END PGP SIGNATURE-----\nby mallory\n",
+            dt.to_hex()
+        );
+        let tm = parse_tag_raw(tampered_mallory.as_bytes(), ObjectFormat::Sha256).unwrap();
+        assert!(!tags_match_compat(&qa1, quoted_alice.as_bytes(), ObjectFormat::Sha1, &tm, tampered_mallory.as_bytes(), ObjectFormat::Sha256));
+        let tampered_kept_sig = String::from_utf8(qa256_raw.clone()).unwrap().replace("by alice", "by mallory");
+        let tks = parse_tag_raw(tampered_kept_sig.as_bytes(), ObjectFormat::Sha256).unwrap();
+        assert!(!tags_match_compat(&qa1, quoted_alice.as_bytes(), ObjectFormat::Sha1, &tks, tampered_kept_sig.as_bytes(), ObjectFormat::Sha256));
 
         // Extra trailing blank line after signature (`\n\n`) must also round-trip byte-for-byte!
         let raw_extra_blank = format!(
@@ -843,10 +903,11 @@ mod tests {
             "44".repeat(32),
         );
         let parsed = parse_commit_raw(raw.as_bytes(), ObjectFormat::Sha1).unwrap();
-        let rewritten = rewrite_commit_bytes(&parsed, dt, &[dp], ObjectFormat::Sha1, ObjectFormat::Sha256, |o, _| {
+        let (rewritten, rt_ok) = rewrite_commit_bytes(&parsed, dt, &[dp], ObjectFormat::Sha1, ObjectFormat::Sha256, |o, _| {
             Err(BridgeError::general(format!("unexpected target {}", o.to_hex())))
         })
         .unwrap();
+        assert!(rt_ok);
         let s = String::from_utf8(rewritten).unwrap();
         assert!(s.contains(&format!("tree {}", dt.to_hex())));
         assert!(s.contains(&format!("parent {}", dp.to_hex())));
