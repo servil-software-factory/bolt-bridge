@@ -1,90 +1,15 @@
 //! Integration tests for annotated/lightweight/nested/signed tags, fail-closed submodule
-//! rejection, corrupt reverse store detection, and non-commit `verify` tamper detection.
+//! rejection, corrupt digest store detection, and non-commit `verify` tamper detection.
 
-use git_bolt::git::resolve_real_git;
+mod common;
+
+use common::{TestDir, bridge, bridge_ok, git, git_raw};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-const NULL_CFG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
-static SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TestDir(PathBuf);
-impl TestDir {
-    fn create(label: &str) -> Self {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("bolt-bridge-tags-{label}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(p.join("home")).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn scrub(cmd: &mut Command, home: &Path) {
-    for k in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_QUARANTINE_PATH",
-        "GIT_CONFIG",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_PREFIX",
-    ] {
-        cmd.env_remove(k);
-    }
-    cmd.env("HOME", home)
-        .env("GIT_CONFIG_GLOBAL", NULL_CFG)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_AUTHOR_NAME", "Tag Tester")
-        .env("GIT_AUTHOR_EMAIL", "tag@example.invalid")
-        .env("GIT_COMMITTER_NAME", "Tag Tester")
-        .env("GIT_COMMITTER_EMAIL", "tag@example.invalid");
-}
-
-fn git_raw(dir: &Path, home: &Path, args: &[&str]) -> Output {
-    let mut cmd = Command::new(resolve_real_git().unwrap());
-    cmd.current_dir(dir).args(args).stdin(Stdio::null());
-    scrub(&mut cmd, home);
-    cmd.output().unwrap()
-}
-
-fn git(dir: &Path, home: &Path, args: &[&str]) -> String {
-    let out = git_raw(dir, home, args);
-    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn bridge(home: &Path, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bolt-bridge"));
-    cmd.args(args).stdin(Stdio::null());
-    scrub(&mut cmd, home);
-    cmd.output().unwrap()
-}
-
-fn bridge_ok(home: &Path, args: &[&str]) -> String {
-    let out = bridge(home, args);
-    assert!(out.status.success(), "bolt-bridge {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
 
 #[test]
 fn annotated_lightweight_nested_and_signed_tags_bridge_bidirectionally() {
     let td = TestDir::create("tags");
-    let home = td.path().join("home");
+    let home = td.home();
     let srv1 = td.path().join("srv1.git");
     let srv2 = td.path().join("srv2.git");
 
@@ -115,7 +40,6 @@ fn annotated_lightweight_nested_and_signed_tags_bridge_bidirectionally() {
     git(&seed, &home, &["push", "-q", srv1.to_str().unwrap(), "main", "--tags"]);
 
     bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
-    bridge_ok(&home, &["migrate", srv1.to_str().unwrap(), srv2.to_str().unwrap(), "--all"]);
     bridge_ok(&home, &["verify", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
 
     let ann_raw = git(&srv2, &home, &["cat-file", "tag", "refs/tags/ann-v1"]);
@@ -149,9 +73,9 @@ fn annotated_lightweight_nested_and_signed_tags_bridge_bidirectionally() {
 }
 
 #[test]
-fn submodule_gitlink_fails_closed_in_both_migrate_and_live_push() {
+fn submodule_gitlink_fails_closed_in_both_sync_and_live_push() {
     let td = TestDir::create("submodules");
-    let home = td.path().join("home");
+    let home = td.home();
     let srv1 = td.path().join("srv1.git");
     let srv2 = td.path().join("srv2.git");
 
@@ -168,7 +92,6 @@ fn submodule_gitlink_fails_closed_in_both_migrate_and_live_push() {
     git(&srv1, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
     git(&seed, &home, &["push", "-q", srv1.to_str().unwrap(), "main"]);
     bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
-    bridge_ok(&home, &["migrate", srv1.to_str().unwrap(), srv2.to_str().unwrap(), "--all"]);
 
     // 1. Live push introducing a 160000 submodule gitlink MUST fail closed cleanly!
     let c1 = td.path().join("c1");
@@ -180,24 +103,22 @@ fn submodule_gitlink_fails_closed_in_both_migrate_and_live_push() {
     let push_err = String::from_utf8_lossy(&push.stderr);
     assert!(push_err.contains("submodule") && push_err.contains(sub_oid_sha1), "unclear error: {push_err}");
 
-    // 2. Full migrate of a repo containing a 160000 submodule MUST also fail closed!
+    // 2. Cold bulk sync of a repo containing a 160000 submodule MUST also fail closed!
     let sub_src = td.path().join("sub-src.git");
     let sub_dst = td.path().join("sub-dst.git");
     fs::create_dir_all(&sub_src).unwrap();
-    fs::create_dir_all(&sub_dst).unwrap();
     git(&sub_src, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
-    git(&sub_dst, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha256"]);
     git(&c1, &home, &["push", "-q", sub_src.to_str().unwrap(), "main"]);
-    let mig = bridge(&home, &["migrate", sub_src.to_str().unwrap(), sub_dst.to_str().unwrap(), "--all"]);
-    assert!(!mig.status.success(), "migrate with submodule must fail closed");
+    let mig = bridge(&home, &["sync", sub_src.to_str().unwrap(), sub_dst.to_str().unwrap(), "--all"]);
+    assert!(!mig.status.success(), "sync with submodule must fail closed");
     let mig_err = String::from_utf8_lossy(&mig.stderr);
-    assert!(mig_err.contains("submodule") && mig_err.contains(sub_oid_sha1), "unclear migrate error: {mig_err}");
+    assert!(mig_err.contains("submodule") && mig_err.contains(sub_oid_sha1), "unclear sync error: {mig_err}");
 }
 
 #[test]
-fn corrupt_reverse_store_and_verify_divergence_including_non_commit_refs_fail_closed() {
+fn corrupt_digest_store_and_verify_divergence_including_non_commit_refs_fail_closed() {
     let td = TestDir::create("corrupt-and-diverge");
-    let home = td.path().join("home");
+    let home = td.home();
     let srv1 = td.path().join("srv1.git");
     let srv2 = td.path().join("srv2.git");
 
@@ -212,19 +133,17 @@ fn corrupt_reverse_store_and_verify_divergence_including_non_commit_refs_fail_cl
     fs::create_dir_all(&srv1).unwrap();
     git(&srv1, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
     git(&seed, &home, &["push", "-q", srv1.to_str().unwrap(), "main", "--tags"]);
-
     bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
-    bridge_ok(&home, &["migrate", srv1.to_str().unwrap(), srv2.to_str().unwrap(), "--all"]);
 
-    // 1. Corrupt a byte in a bolt-rev shard -> status MUST fail closed with exit code 3 (CorruptStore)!
-    let rev_dir = srv1.join("bolt-rev");
-    let first_shard = fs::read_dir(&rev_dir).unwrap().next().unwrap().unwrap().path();
+    // 1. Corrupt a byte in a unified `bolt-b3/` shard -> status MUST fail closed with exit code 3 (CorruptStore)!
+    let store_dir = srv1.join("bolt-b3");
+    let first_shard = fs::read_dir(&store_dir).unwrap().next().unwrap().unwrap().path();
     let orig = fs::read(&first_shard).unwrap();
     let mut bad = orig.clone();
     bad[9] ^= 0xff;
     fs::write(&first_shard, &bad).unwrap();
     let st_out = bridge(&home, &["status", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
-    assert_eq!(st_out.status.code(), Some(3), "corrupt reverse shard must return exit 3, got: {}", String::from_utf8_lossy(&st_out.stderr));
+    assert_eq!(st_out.status.code(), Some(3), "corrupt digest shard must return exit 3, got: {}", String::from_utf8_lossy(&st_out.stderr));
     fs::write(&first_shard, &orig).unwrap();
 
     // 2. Tamper annotated tag message on srv2 -> verify MUST catch tag metadata mismatch (exit 2)!

@@ -9,13 +9,12 @@
 
 use crate::error::BridgeError;
 use crate::git::BatchReader;
-use crate::store::ShardCache;
+use crate::store::DigestCache;
 use git_bolt::canonical::{GIT_TAG_SIG_MARKERS, Target, canonical_commit, canonical_tree, canonicalize_mode, hash_commit, hash_directory, hash_file};
 use git_bolt::digest::{B3Digest, Digest, Format};
 use git_bolt::git::{GitOid, ObjectFormat};
 use git_bolt::text::sanitize_for_tty;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 pub const MAX_TAG_DEPTH: usize = 16;
 pub const MAX_TREE_DEPTH: usize = 4096;
@@ -30,22 +29,31 @@ pub struct VerifiedCommit {
 }
 
 impl VerifiedCommit {
+    #[allow(clippy::too_many_arguments)]
     pub fn verify(
         src: GitOid,
         dst: GitOid,
         src_tree_b3: B3Digest,
         dst_tree_b3: B3Digest,
-        parents: &[B3Digest],
+        src_parents: &[B3Digest],
+        dst_parents: &[B3Digest],
         src_raw: &[u8],
         dst_raw: &[u8],
     ) -> Result<Self, BridgeError> {
+        if src.format() == dst.format() {
+            return Err(BridgeError::verification(format!("commit {} and {} have the same object format", src.to_hex(), dst.to_hex())));
+        }
         let same = |what: &str, a: B3Digest, b: B3Digest| {
             let differ =
                 || BridgeError::verification(format!("{what} of commit {} have different digests: {} != {}", src.to_hex(), Digest::new(a), Digest::new(b)));
             if a == b { Ok(Digest::new(a)) } else { Err(differ()) }
         };
         same("the files", src_tree_b3, dst_tree_b3)?;
-        let [of_src, of_dst] = [src_raw, dst_raw].map(|raw| hash_commit(Format::B31, &canonical_commit(Format::B31, &src_tree_b3, parents, raw)));
+        if src_parents != dst_parents {
+            return Err(BridgeError::verification(format!("the parents of commit {} have different digests", src.to_hex())));
+        }
+        let of_src = hash_commit(Format::B31, &canonical_commit(Format::B31, &src_tree_b3, src_parents, src_raw));
+        let of_dst = hash_commit(Format::B31, &canonical_commit(Format::B31, &dst_tree_b3, dst_parents, dst_raw));
         Ok(Self { src, dst, digest: same("the two forms", of_src, of_dst)? })
     }
 
@@ -62,38 +70,113 @@ impl VerifiedCommit {
     }
 }
 
+/// Stack-allocated Git tree octal mode preserving exact historical mode bytes (e.g. `100664`, `40000`)
+/// coupled tightly to its parsed `u32` bits so the two representations can never desync.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TreeMode {
+    raw: [u8; 7],
+    len: u8,
+    bits: u32,
+}
+
+impl TreeMode {
+    pub fn parse(raw: &[u8]) -> Result<Self, BridgeError> {
+        if raw.is_empty() || raw.len() > 7 || !raw.iter().all(|b| matches!(b, b'0'..=b'7')) {
+            return Err(BridgeError::general(format!("bad octal mode {:?}", sanitize_for_tty(&String::from_utf8_lossy(raw)))));
+        }
+        let s = std::str::from_utf8(raw).expect("octal digits are ASCII");
+        let bits = u32::from_str_radix(s, 8).map_err(|_| BridgeError::general(format!("bad octal mode {:?}", sanitize_for_tty(s))))?;
+        let mut buf = [0u8; 7];
+        buf[..raw.len()].copy_from_slice(raw);
+        Ok(Self { raw: buf, len: raw.len() as u8, bits })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.raw[..self.len as usize]
+    }
+
+    pub const fn bits(&self) -> u32 {
+        self.bits
+    }
+
+    pub const fn is_dir(&self) -> bool {
+        (self.bits & 0o170000) == 0o040000
+    }
+
+    pub const fn is_gitlink(&self) -> bool {
+        (self.bits & 0o170000) == 0o160000
+    }
+}
+
+/// Borrowed raw Git tree entry for zero-allocation scanning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TreeEntryRef<'a> {
+    pub mode: TreeMode,
+    pub name: &'a [u8],
+    pub oid: GitOid,
+}
+
+/// Zero-allocation iterator over raw Git tree bytes.
+pub struct TreeIter<'a> {
+    raw: &'a [u8],
+    fmt: ObjectFormat,
+    pos: usize,
+}
+
+pub fn iter_raw_tree(raw: &[u8], fmt: ObjectFormat) -> TreeIter<'_> {
+    TreeIter { raw, fmt, pos: 0 }
+}
+
+impl<'a> Iterator for TreeIter<'a> {
+    type Item = Result<TreeEntryRef<'a>, BridgeError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.raw.len() {
+            return None;
+        }
+        let res = (|| {
+            let sp = self.raw[self.pos..].iter().position(|&b| b == b' ').ok_or_else(|| BridgeError::general("malformed tree mode"))? + self.pos;
+            let mode = TreeMode::parse(&self.raw[self.pos..sp])?;
+            let nul = self.raw[sp + 1..].iter().position(|&b| b == 0).ok_or_else(|| BridgeError::general("malformed tree entry name"))? + sp + 1;
+            let name = &self.raw[sp + 1..nul];
+            let oid_start = nul + 1;
+            let oid_end = oid_start + self.fmt.oid_len();
+            if oid_end > self.raw.len() {
+                return Err(BridgeError::general("truncated tree object OID"));
+            }
+            let oid = GitOid::from_bytes(&self.raw[oid_start..oid_end], self.fmt).map_err(BridgeError::general)?;
+            self.pos = oid_end;
+            Ok(TreeEntryRef { mode, name, oid })
+        })();
+        if res.is_err() {
+            self.pos = self.raw.len();
+        }
+        Some(res)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawTreeEntry {
-    pub mode_raw: Vec<u8>,
-    pub mode: u32,
+    pub mode: TreeMode,
     pub name: Vec<u8>,
     pub oid: GitOid,
 }
 
 pub fn parse_raw_tree(raw: &[u8], fmt: ObjectFormat) -> Result<Vec<RawTreeEntry>, BridgeError> {
-    let oid_len = fmt.oid_len();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < raw.len() {
-        let sp = raw[i..].iter().position(|&b| b == b' ').ok_or_else(|| BridgeError::general("malformed tree mode"))? + i;
-        let mode_raw = raw[i..sp].to_vec();
-        if mode_raw.is_empty() || !mode_raw.iter().all(|b| matches!(b, b'0'..=b'7')) {
-            return Err(BridgeError::general(format!("bad octal mode {:?}", sanitize_for_tty(&String::from_utf8_lossy(&mode_raw)))));
-        }
-        let mode_s = std::str::from_utf8(&mode_raw).expect("octal digits are ASCII");
-        let mode = u32::from_str_radix(mode_s, 8).map_err(|_| BridgeError::general(format!("bad octal mode {:?}", sanitize_for_tty(mode_s))))?;
-        let nul = raw[sp + 1..].iter().position(|&b| b == 0).ok_or_else(|| BridgeError::general("malformed tree entry name"))? + sp + 1;
-        let name = raw[sp + 1..nul].to_vec();
-        let oid_start = nul + 1;
-        let oid_end = oid_start + oid_len;
-        if oid_end > raw.len() {
-            return Err(BridgeError::general("truncated tree object OID"));
-        }
-        let oid = GitOid::from_bytes(&raw[oid_start..oid_end], fmt).map_err(BridgeError::general)?;
-        out.push(RawTreeEntry { mode_raw, mode, name, oid });
-        i = oid_end;
+    iter_raw_tree(raw, fmt).map(|r| r.map(|e| RawTreeEntry { mode: e.mode, name: e.name.to_vec(), oid: e.oid })).collect()
+}
+
+/// Encode raw Git tree bytes preserving exact entry mode bytes (including historical `100664`).
+pub fn encode_raw_tree(entries: &[(TreeMode, &[u8], GitOid)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(entries.len() * 48);
+    for &(mode, name, oid) in entries {
+        out.extend_from_slice(mode.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(name);
+        out.push(0);
+        out.extend_from_slice(oid.as_bytes());
     }
-    Ok(out)
+    out
 }
 
 pub fn fail_submodule(name: &[u8], oid: GitOid) -> BridgeError {
@@ -104,15 +187,7 @@ pub fn fail_submodule(name: &[u8], oid: GitOid) -> BridgeError {
     ))
 }
 
-#[derive(Clone, Debug)]
-pub struct ParsedCommit {
-    pub tree: GitOid,
-    pub parents: Vec<GitOid>,
-    pub headers: Vec<(String, Vec<u8>)>,
-    pub body: Vec<u8>,
-}
-
-pub fn parse_commit_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedCommit, BridgeError> {
+fn parse_git_headers(raw: &[u8], kind: &str) -> Result<(Vec<(String, Vec<u8>)>, Vec<u8>), BridgeError> {
     let sep = raw.windows(2).position(|w| w == b"\n\n");
     let (hdr_block, body) = match sep {
         Some(pos) => (&raw[..pos], raw[pos..].to_vec()),
@@ -125,15 +200,58 @@ pub fn parse_commit_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedCommit, B
             continue;
         }
         if line.starts_with(b" ") {
-            let last = headers.last_mut().ok_or_else(|| BridgeError::general("commit header continuation without header"))?;
+            let last = headers.last_mut().ok_or_else(|| BridgeError::general(format!("{kind} header continuation without header")))?;
             last.1.push(b'\n');
             last.1.extend_from_slice(line);
         } else {
-            let sp = line.iter().position(|&b| b == b' ').ok_or_else(|| BridgeError::general("malformed commit header without space"))?;
-            let k = std::str::from_utf8(&line[..sp]).map_err(|_| BridgeError::general("non-ASCII commit header key"))?.to_owned();
+            let sp = line.iter().position(|&b| b == b' ').ok_or_else(|| BridgeError::general(format!("malformed {kind} header without space")))?;
+            let k = std::str::from_utf8(&line[..sp]).map_err(|_| BridgeError::general(format!("non-ASCII {kind} header key")))?.to_owned();
             headers.push((k, line[sp + 1..].to_vec()));
         }
     }
+    Ok((headers, body))
+}
+
+/// Unfold a multi-line Git header value (`mergetag`, `gpgsig`, `gpgsig-sha256`):
+/// strips the single leading `' '` on continuation lines and appends the stripped final `\n`.
+pub fn unfold_git_header(val: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(val.len() + 1);
+    for (idx, line) in val.split(|&b| b == b'\n').enumerate() {
+        if idx > 0 {
+            out.push(b'\n');
+            out.extend_from_slice(line.strip_prefix(b" ").unwrap_or(line));
+        } else {
+            out.extend_from_slice(line);
+        }
+    }
+    out.push(b'\n');
+    out
+}
+
+/// Fold raw multi-line payload bytes into `<key> <line0>\n <line1>...` (no trailing `\n`).
+fn fold_git_header(key: &str, bytes: &[u8], out: &mut Vec<u8>) {
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    out.extend_from_slice(key.as_bytes());
+    out.push(b' ');
+    for (idx, line) in trimmed.split(|&b| b == b'\n').enumerate() {
+        if idx > 0 {
+            out.push(b'\n');
+            out.push(b' ');
+        }
+        out.extend_from_slice(line);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ParsedCommit {
+    pub tree: GitOid,
+    pub parents: Vec<GitOid>,
+    pub headers: Vec<(String, Vec<u8>)>,
+    pub body: Vec<u8>,
+}
+
+pub fn parse_commit_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedCommit, BridgeError> {
+    let (headers, body) = parse_git_headers(raw, "commit")?;
     let (first_k, first_v) = headers.first().ok_or_else(|| BridgeError::general("commit missing tree header"))?;
     if first_k != "tree" {
         return Err(BridgeError::general("commit must begin with tree header"));
@@ -160,47 +278,38 @@ pub fn parse_commit_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedCommit, B
     Ok(ParsedCommit { tree, parents, headers, body })
 }
 
-/// Unfold a raw `mergetag` commit header value (continuation lines prefixed by a
-/// single `' '`) into raw embedded tag object bytes (ending in `\n`).
-pub fn unfold_mergetag_value(val: &[u8]) -> Vec<u8> {
-    let mut embedded = Vec::with_capacity(val.len() + 1);
-    for (idx, line) in val.split(|&b| b == b'\n').enumerate() {
-        if idx > 0 {
-            embedded.push(b'\n');
-            embedded.extend_from_slice(line.strip_prefix(b" ").unwrap_or(line));
-        } else {
-            embedded.extend_from_slice(line);
-        }
-    }
-    embedded.push(b'\n');
-    embedded
-}
-
-/// Fold raw embedded tag object bytes back into a `mergetag ` commit header line
-/// plus single-space-indented continuation lines (no trailing `\n`).
-fn fold_mergetag_bytes(tag_bytes: &[u8], out: &mut Vec<u8>) {
-    let trimmed = tag_bytes.strip_suffix(b"\n").unwrap_or(tag_bytes);
-    out.extend_from_slice(b"mergetag ");
-    for (idx, line) in trimmed.split(|&b| b == b'\n').enumerate() {
-        if idx > 0 {
-            out.push(b'\n');
-            out.push(b' ');
-        }
-        out.extend_from_slice(line);
-    }
-}
-
 /// Parse every `mergetag` header on `parsed` and return `(target_oid, target_type)` pairs.
 pub fn extract_mergetag_targets(parsed: &ParsedCommit, fmt: ObjectFormat) -> Result<Vec<(GitOid, String)>, BridgeError> {
     let mut targets = Vec::new();
     for (k, v) in &parsed.headers {
         if k == "mergetag" {
-            let emb = unfold_mergetag_value(v);
+            let emb = unfold_git_header(v);
             let tag = parse_tag_raw(&emb, fmt)?;
             targets.push((tag.target, tag.target_type));
         }
     }
     Ok(targets)
+}
+
+/// Peel a `mergetag` tag chain (bounded by `MAX_TAG_DEPTH` + cycle guard) to discover any
+/// terminal commit dependency so topological commit schedulers translate it first.
+pub fn peel_tag_to_commit<F>(mut cur: GitOid, mut load_tag: F) -> Result<Option<GitOid>, BridgeError>
+where
+    F: FnMut(GitOid) -> Result<ParsedTag, BridgeError>,
+{
+    let mut seen = HashSet::new();
+    for _ in 0..=MAX_TAG_DEPTH {
+        if !seen.insert(cur) {
+            return Err(BridgeError::general(format!("cyclic mergetag tag target {}", cur.to_hex())));
+        }
+        let tag = load_tag(cur)?;
+        match tag.target_type.as_str() {
+            "commit" => return Ok(Some(tag.target)),
+            "tag" => cur = tag.target,
+            _ => return Ok(None),
+        }
+    }
+    Err(BridgeError::general(format!("nested annotated tag depth exceeds {MAX_TAG_DEPTH}")))
 }
 
 pub fn rewrite_commit_bytes<F>(
@@ -244,7 +353,7 @@ where
             out.extend_from_slice(b"parent ");
             out.extend_from_slice(dp.to_hex().as_bytes());
         } else if k == "mergetag" {
-            let emb_raw = unfold_mergetag_value(v);
+            let emb_raw = unfold_git_header(v);
             let emb_parsed = parse_tag_raw(&emb_raw, src_fmt)?;
             let dst_emb_target = if emb_parsed.target_type == "commit"
                 && let Some(pos) = parsed.parents.iter().position(|&p| p == emb_parsed.target)
@@ -254,7 +363,7 @@ where
                 resolve_mergetag_target(emb_parsed.target, &emb_parsed.target_type)?
             };
             let rewritten_tag = rewrite_tag_bytes(&emb_parsed, dst_emb_target, src_fmt, dst_fmt);
-            fold_mergetag_bytes(&rewritten_tag, &mut out);
+            fold_git_header("mergetag", &rewritten_tag, &mut out);
         } else {
             out.extend_from_slice(k.as_bytes());
             out.push(b' ');
@@ -310,33 +419,12 @@ fn translate_bolt_links(
 pub struct ParsedTag {
     pub target: GitOid,
     pub target_type: String,
-    pub tag_name: Vec<u8>,
     pub headers: Vec<(String, Vec<u8>)>,
     pub body: Vec<u8>,
 }
 
 pub fn parse_tag_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedTag, BridgeError> {
-    let sep = raw.windows(2).position(|w| w == b"\n\n");
-    let (hdr_block, body) = match sep {
-        Some(pos) => (&raw[..pos], raw[pos..].to_vec()),
-        None if raw.ends_with(b"\n") => (&raw[..raw.len() - 1], b"\n".to_vec()),
-        None => (raw, Vec::new()),
-    };
-    let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
-    for line in hdr_block.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with(b" ") {
-            let last = headers.last_mut().ok_or_else(|| BridgeError::general("tag header continuation without header"))?;
-            last.1.push(b'\n');
-            last.1.extend_from_slice(line);
-        } else {
-            let sp = line.iter().position(|&b| b == b' ').ok_or_else(|| BridgeError::general("malformed tag header"))?;
-            let k = std::str::from_utf8(&line[..sp]).map_err(|_| BridgeError::general("non-ASCII tag header key"))?.to_owned();
-            headers.push((k, line[sp + 1..].to_vec()));
-        }
-    }
+    let (headers, body) = parse_git_headers(raw, "tag")?;
     if headers.len() < 3 || headers[0].0 != "object" || headers[1].0 != "type" || headers[2].0 != "tag" {
         return Err(BridgeError::general("annotated tag must begin with object, type, and tag headers in order"));
     }
@@ -348,8 +436,7 @@ pub fn parse_tag_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedTag, BridgeE
     let obj_s = std::str::from_utf8(&headers[0].1).map_err(|_| BridgeError::general("non-ASCII tag object header"))?;
     let target = GitOid::from_hex(obj_s, fmt).map_err(BridgeError::general)?;
     let target_type = std::str::from_utf8(&headers[1].1).map_err(|_| BridgeError::general("non-ASCII tag type header"))?.to_owned();
-    let tag_name = headers[2].1.clone();
-    Ok(ParsedTag { target, target_type, tag_name, headers, body })
+    Ok(ParsedTag { target, target_type, headers, body })
 }
 
 /// Split a tag body (bytes after `\n\n`) into `(message, Some(trailing_sig))`
@@ -398,24 +485,6 @@ const fn sig_header_for_format(fmt: ObjectFormat) -> &'static str {
     }
 }
 
-/// Unfold a tag's `gpgsig` / `gpgsig-sha256` header value back into a raw trailing
-/// signature block (exact inverse of folding: strips the single leading `' '` on
-/// continuation lines and appends the stripped final `\n`, preserving any extra
-/// trailing blank lines byte-for-byte).
-fn unfold_sig_header_value(val: &[u8]) -> Vec<u8> {
-    let mut sig = Vec::with_capacity(val.len() + 1);
-    for (idx, line) in val.split(|&b| b == b'\n').enumerate() {
-        if idx > 0 {
-            sig.push(b'\n');
-            sig.extend_from_slice(line.strip_prefix(b" ").unwrap_or(line));
-        } else {
-            sig.extend_from_slice(line);
-        }
-    }
-    sig.push(b'\n');
-    sig
-}
-
 /// Rewrite an annotated tag across object formats matching Git's official
 /// `hash-function-transition.txt` / `object-file-convert.c` `convert_tag_object`:
 /// - rewrites `object <src>` to `object <dst>`,
@@ -437,7 +506,7 @@ pub fn rewrite_tag_bytes(parsed: &ParsedTag, dst_target: GitOid, src_fmt: Object
     let mut first = true;
     for (k, v) in &parsed.headers {
         if k == dst_sig_hdr {
-            restored_dst_sigs.push(unfold_sig_header_value(v));
+            restored_dst_sigs.push(unfold_git_header(v));
             continue;
         }
         if !first {
@@ -457,16 +526,7 @@ pub fn rewrite_tag_bytes(parsed: &ParsedTag, dst_target: GitOid, src_fmt: Object
         if !first {
             out.push(b'\n');
         }
-        out.extend_from_slice(src_sig_hdr.as_bytes());
-        out.push(b' ');
-        let trimmed = sig.strip_suffix(b"\n").unwrap_or(sig);
-        for (idx, line) in trimmed.split(|&b| b == b'\n').enumerate() {
-            if idx > 0 {
-                out.push(b'\n');
-                out.push(b' ');
-            }
-            out.extend_from_slice(line);
-        }
+        fold_git_header(src_sig_hdr, sig, &mut out);
     }
     if has_sep {
         out.extend_from_slice(b"\n\n");
@@ -512,30 +572,31 @@ pub fn canonical_tag_metadata_bytes(parsed: &ParsedTag) -> Vec<u8> {
     out
 }
 
-/// The digest of a directory with these entries, for each of which `targets` has what is in it.
+/// Compute the canonical `git-bolt` 6 directory BLAKE3 digest for `entries` paired with `targets`.
 pub fn hash_tree(entries: &[RawTreeEntry], targets: &[Target]) -> Result<B3Digest, BridgeError> {
-    let entry = |(entry, target): (&'_ RawTreeEntry, &Target)| Ok((canonicalize_mode(&entry.mode_raw)?.0.to_vec(), entry.name.clone(), *target));
-    let entries: Vec<(Vec<u8>, Vec<u8>, Target)> = entries.iter().zip(targets).map(entry).collect::<Result<_, String>>().map_err(BridgeError::general)?;
-    let entries: Vec<_> = entries.iter().map(|(mode, name, target)| (&mode[..], &name[..], *target)).collect();
-    canonical_tree(&entries).map(|raw| hash_directory(&raw)).map_err(BridgeError::general)
+    let mut canon: Vec<(&[u8], &[u8], Target)> = Vec::with_capacity(entries.len());
+    for (entry, &target) in entries.iter().zip(targets) {
+        let (mode_s, _) = canonicalize_mode(entry.mode.as_bytes()).map_err(BridgeError::general)?;
+        canon.push((mode_s, entry.name.as_slice(), target));
+    }
+    canonical_tree(&canon).map(|raw| hash_directory(&raw)).map_err(BridgeError::general)
 }
 
-/// Iteratively compute canonical `b3_tree` for `root_tree_oid` using a heap work stack and
-/// cycle guard (immune to stack overflow on deeply nested or cyclic trees).
+/// Iteratively compute canonical `b3_tree` for `root_tree_oid` using a heap work stack,
+/// `MAX_TREE_DEPTH` enforcement, and a cycle guard.
 pub fn compute_tree_b3(
-    repo_dir: &Path,
     reader: &mut BatchReader,
     fmt: ObjectFormat,
     root_tree_oid: GitOid,
     blob_b3: &mut HashMap<GitOid, B3Digest>,
     tree_b3: &mut HashMap<GitOid, B3Digest>,
-    mut shard_cache: Option<(&mut ShardCache, &mut Vec<(GitOid, B3Digest)>)>,
+    mut disk_cache: Option<(&mut DigestCache, &mut Vec<(GitOid, B3Digest)>)>,
 ) -> Result<B3Digest, BridgeError> {
     if let Some(&d) = tree_b3.get(&root_tree_oid) {
         return Ok(d);
     }
-    if let Some((ref mut sc, _)) = shard_cache
-        && let Some(d) = sc.lookup(repo_dir, "bolt-obj-b3", root_tree_oid)?
+    if let Some((ref mut dc, _)) = disk_cache
+        && let Some(d) = dc.lookup(root_tree_oid)?
     {
         tree_b3.insert(root_tree_oid, d);
         return Ok(d);
@@ -552,6 +613,9 @@ pub fn compute_tree_b3(
     let mut visiting: HashSet<GitOid> = HashSet::new();
 
     let push_tree = |oid: GitOid, reader: &mut BatchReader, stack: &mut Vec<Frame>, visiting: &mut HashSet<GitOid>| -> Result<(), BridgeError> {
+        if stack.len() >= MAX_TREE_DEPTH {
+            return Err(BridgeError::general(format!("tree nesting depth exceeds {MAX_TREE_DEPTH}")));
+        }
         if !visiting.insert(oid) {
             return Err(BridgeError::general(format!("cyclic subtree reference at {}", oid.to_hex())));
         }
@@ -570,14 +634,13 @@ pub fn compute_tree_b3(
     while let Some(frame) = stack.last_mut() {
         if frame.next_idx < frame.entries.len() {
             let entry = frame.entries[frame.next_idx].clone();
-            let file_type = entry.mode & 0o170000;
-            if file_type == 0o160000 {
+            if entry.mode.is_gitlink() {
                 return Err(fail_submodule(&entry.name, entry.oid));
-            } else if file_type == 0o040000 {
+            } else if entry.mode.is_dir() {
                 let resolved = if let Some(&d) = tree_b3.get(&entry.oid) {
                     Some(d)
-                } else if let Some((ref mut sc, _)) = shard_cache
-                    && let Some(d) = sc.lookup(repo_dir, "bolt-obj-b3", entry.oid)?
+                } else if let Some((ref mut dc, _)) = disk_cache
+                    && let Some(d) = dc.lookup(entry.oid)?
                 {
                     tree_b3.insert(entry.oid, d);
                     Some(d)
@@ -593,8 +656,8 @@ pub fn compute_tree_b3(
             } else {
                 let d = if let Some(&cached) = blob_b3.get(&entry.oid) {
                     cached
-                } else if let Some((ref mut sc, _)) = shard_cache
-                    && let Some(disk) = sc.lookup(repo_dir, "bolt-obj-b3", entry.oid)?
+                } else if let Some((ref mut dc, _)) = disk_cache
+                    && let Some(disk) = dc.lookup(entry.oid)?
                 {
                     blob_b3.insert(entry.oid, disk);
                     disk
@@ -606,7 +669,7 @@ pub fn compute_tree_b3(
                     }
                     let bd = hash_file(&braw);
                     blob_b3.insert(entry.oid, bd);
-                    if let Some((_, ref mut nc)) = shard_cache {
+                    if let Some((_, ref mut nc)) = disk_cache {
                         nc.push((entry.oid, bd));
                     }
                     bd
@@ -619,7 +682,7 @@ pub fn compute_tree_b3(
             visiting.remove(&done.oid);
             let d = hash_tree(&done.entries, &done.targets)?;
             tree_b3.insert(done.oid, d);
-            if let Some((_, ref mut nc)) = shard_cache {
+            if let Some((_, ref mut nc)) = disk_cache {
                 nc.push((done.oid, d));
             }
         }
@@ -697,6 +760,19 @@ mod tests {
             dp.to_hex()
         )));
         assert!(s.contains(&format!("bolt-links blake3-v3 sha256 t={}:{} p={}:{}", dt.to_hex(), "33".repeat(32), dp.to_hex(), "44".repeat(32))));
+    }
+
+    #[test]
+    fn verified_commit_rejects_same_format_and_parent_mismatch() {
+        let s1 = GitOid::from_hex(&"11".repeat(20), ObjectFormat::Sha1).unwrap();
+        let s2 = GitOid::from_hex(&"22".repeat(20), ObjectFormat::Sha1).unwrap();
+        let d1 = GitOid::from_hex(&"aa".repeat(32), ObjectFormat::Sha256).unwrap();
+        let raw = b"tree 1111111111111111111111111111111111111111\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nhi\n";
+        assert_eq!(VerifiedCommit::verify(s1, s2, [1; 32], [1; 32], &[], &[], raw, raw).unwrap_err().kind(), crate::error::ErrorKind::Verification);
+        assert_eq!(
+            VerifiedCommit::verify(s1, d1, [1; 32], [1; 32], &[[2; 32]], &[[3; 32]], raw, raw).unwrap_err().kind(),
+            crate::error::ErrorKind::Verification
+        );
     }
 
     #[test]

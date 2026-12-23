@@ -2,7 +2,7 @@
 """Clean-$HOME real-user smoke suite for bolt-bridge.
 
 Exercises the compiled bolt-bridge binary in a fresh temporary $HOME through:
-  1. init-pair (using default deterministic lockfile) + migrate --all (SHA-1 -> SHA-256)
+  1. One-command `init-pair` (auto-creates peer, bulk-syncs history, installs hooks)
   2. Plain SHA-1 and native SHA-256 clients pushing & pulling branches + annotated tags
   3. Independent `bolt-bridge verify`, `bolt-bridge status --json`, and `bolt-bridge sync --all --prune`
   4. Standalone `tools/mirror_ci.py` live-mirror orchestration + verifiable native SHA-256 bundle
@@ -61,8 +61,8 @@ def main() -> int:
         run(["git", "init", "--bare", "-q", "-b", "main", "--object-format=sha1"], srv1, env)
         run(["git", "push", "-q", str(srv1), "main", "--tags"], seed, env)
 
+        # ONE command initializes peer, syncs history, and installs hooks!
         run([str(exe), "init-pair", str(srv1), str(srv2)], td, env)
-        run([str(exe), "migrate", str(srv1), str(srv2), "--all"], td, env)
         run([str(exe), "verify", str(srv1), str(srv2)], td, env)
 
         c2 = td / "c2"
@@ -77,7 +77,7 @@ def main() -> int:
         assert (c1 / "sha256.txt").read_text(encoding="utf-8") == "written in native sha256\n"
         run([str(exe), "verify", str(srv1), str(srv2)], td, env)
         st = run([str(exe), "status", str(srv1), str(srv2), "--json"], td, env).stdout
-        assert '"format":"sha1"' in st and '"format":"sha256"' in st
+        assert '"format":"sha1"' in st and '"format":"sha256"' in st and '"pre_receive":"managed"' in st
 
         # Exercise standalone tools/mirror_ci.py orchestrator using only real CLI primitives!
         out_dir = td / "mirror-out"

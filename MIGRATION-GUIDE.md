@@ -29,17 +29,15 @@ Phase 3: Retire SHA-1 Endpoint
 Start by creating a native SHA-256 mirror of your existing SHA-1 repository and verifying 100% canonical 256-bit BLAKE3 parity across every branch and tag:
 
 ```sh
-# Create an empty bare native SHA-256 repository
-git init --bare -b main --object-format=sha256 /srv/git/project-sha256.git
-
-# Bulk-migrate all branches & tags via the unified Packfile v2 engine
-bolt-bridge migrate /srv/git/project-sha1.git /srv/git/project-sha256.git --all
+# Sync all branches & tags into a brand-new native SHA-256 bare repo
+# (auto-creates project-sha256.git preserving your default branch, runs Packfile v2 + delta repack)
+bolt-bridge sync /srv/git/project-sha1.git /srv/git/project-sha256.git --all
 
 # Independently verify 100% canonical 256-bit BLAKE3 parity across every ref
 bolt-bridge verify /srv/git/project-sha1.git /srv/git/project-sha256.git
 ```
 
-Keep it continuously synced via cron or systemd timer (no hooks on your production SHA-1 repo yet!):
+Keep it continuously synced via cron or systemd timer (no hooks on your production SHA-1 repo yet!; add `--force` if your mirror must track upstream force-pushes):
 
 ```sh
 bolt-bridge sync /srv/git/project-sha1.git /srv/git/project-sha256.git --all --prune
@@ -53,7 +51,7 @@ bolt-bridge sync /srv/git/project-sha1.git /srv/git/project-sha256.git --all --p
 
 ## Phase 1 — Turn On Bidirectional Sync (Opt-In SHA-256 Writers)
 
-Once Phase 0 is clean, install the linearizable `pre-receive` and `post-receive` hooks on **both** bare repositories with one command (refusing to clobber existing foreign hooks unless `--force` is passed; `--lock` defaults deterministically to `/srv/git/project-sha1.git/bolt-bridge.lock`):
+Once Phase 0 is clean (or straight from an existing SHA-1 bare repo in one shot!), wire the linearizable `pre-receive` and `post-receive` hooks on **both** bare repositories with one command (refusing to clobber existing foreign hooks unless `--force` is passed; always serialized by `/srv/git/project-sha1.git/bolt-bridge.lock`, syncing existing history before arming hooks):
 
 ```sh
 bolt-bridge init-pair /srv/git/project-sha1.git /srv/git/project-sha256.git
@@ -94,7 +92,7 @@ git branch review <Git ID>
 Even when your upstream forge (like GitHub) only speaks SHA-1, you can still maintain a continuously verified native SHA-256 mirror or worktree:
 
 ### Option A — Automated CI Mirror & Native SHA-256 Bundles (`tools/mirror_ci.py`)
-Run [`tools/mirror_ci.py`](tools/mirror_ci.py) on a schedule (e.g. every 6 hours in GitHub Actions) — it orchestrates standard `git fetch`, `bolt-bridge migrate`/`sync`, `bolt-bridge verify`, a live bidirectional SHA-256 → SHA-1 push canary + CAS conflict check, and `git bundle create` to publish a verifiable native SHA-256 `.bundle` + `STATUS.md` + `metrics.json` + `index.html`:
+Run [`tools/mirror_ci.py`](tools/mirror_ci.py) on a schedule (e.g. every 6 hours in GitHub Actions) — it orchestrates standard `git fetch`, `bolt-bridge sync`, `bolt-bridge verify`, and `git bundle create` to publish a verifiable native SHA-256 `.bundle` + `STATUS.md` + `metrics.json` + `index.html`:
 
 ```sh
 python3 tools/mirror_ci.py \
@@ -133,4 +131,4 @@ Because a 20-byte SHA-1 submodule gitlink (`160000`) is invalid in a native SHA-
 ## Important Operational Notes
 
 - **Commit & tag signatures & Git `extensions.compatObjectFormat` parity:** `bolt-bridge` follows Git's official `hash-function-transition.txt` / `extensions.compatObjectFormat` object conversion byte-for-byte — preserving `gpgsig`/`gpgsig-sha256` on commits, relocating/restoring foreign tag signatures in `gpgsig`/`gpgsig-sha256` on annotated tags, and converting embedded `mergetag` headers identically. Translated plain commits, signed commits, signed tags, and `mergetag` merges therefore produce the **exact same SHA-256 object IDs as stock Git's `extensions.compatObjectFormat = sha256`**, pass `git log --show-signature` without `malformed mergetag` warnings, and round-trip cleanly into Git `compatObjectFormat = sha1` repos without `error: bogus tag object`. Note that in a plain SHA-256 repo without `compatObjectFormat = sha1`, a `gpgsig` header cannot verify on its own; if you want native format-independent cryptographic verification across both sides, use [`git-bolt`](https://github.com/servil-software-factory/git-bolt): the BLAKE3 digests in its tags and stamps are the same on both sides.
-- **Backup & crash recovery:** All local reverse shards (`bolt-rev/`, `bolt-obj-b3/`) are BLAKE3-checksummed, written atomically via temp+rename **before** the single atomic ref + `refs/bolt/index` transaction commits. If a local shard is ever damaged on disk, `bolt-bridge` fails closed with exit code `3` rather than trusting corrupt state; re-running `bolt-bridge migrate --all` rebuilds clean stores deterministically without ever deleting shards up front.
+- **Backup & crash recovery:** All local digest shards (`bolt-b3/`) are keyed-BLAKE3-checksummed (`BBRV` v3), written atomically via fsynced temp+rename **before** the single atomic ref + `refs/bolt/index` transaction commits. If a local shard is ever damaged on disk, `bolt-bridge` fails closed with exit code `3` rather than trusting corrupt state; because `bolt-b3/` is purely a derived cache, deleting `bolt-b3/` and re-running `bolt-bridge sync` rebuilds clean stores deterministically from authoritative Git objects. If a local Git process crashes after `pre-receive` commits the peer and before updating local refs, retrying the same `git push` (or running `bolt-bridge sync`) heals the pair back into parity cleanly.

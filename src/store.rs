@@ -1,39 +1,35 @@
-//! Crash-only, BLAKE3-checksummed pure-binary local reverse stores (`bolt-rev`, `bolt-obj-b3`)
-//! with per-session shard caching, plus `refs/bolt/index` of `git-bolt` 6 (`SPEC.md` §6) single-shard
-//! lookup and pure object-building commit constructor (atomic ref publication left to caller!).
+//! Crash-only, BLAKE3-checksummed unified local digest store (`bolt-b3/`, `BBRV` v3)
+//! with zero-allocation per-repo shard caching, plus `refs/bolt/index` of `git-bolt` 6
+//! (`SPEC.md` §6) single-shard lookup and subprocess-free commit builder.
 
 use crate::error::BridgeError;
-use crate::git::{BatchReader, Repo, TempDir, atomic_write_bytes, refuse_symlink};
+use crate::git::{BatchReader, Repo, atomic_write_bytes, refuse_symlink};
+use crate::translate::{TreeMode, encode_raw_tree, parse_commit_raw, parse_raw_tree};
 use git_bolt::canonical::hash_with_context;
 use git_bolt::chain::Verifier;
 use git_bolt::digest::{B3Digest, Digest, Format, Scope};
 use git_bolt::error::BoltError;
 use git_bolt::git::{GitOid, GitRepo, ObjectFormat};
 use git_bolt::index::{INDEX_REF, IndexRow, decode_shard, encode_shard};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const REV_MAGIC: &[u8; 4] = b"BBRV";
-/// Version 1 had the digests of git-bolt 5. Such a file is no error, but nothing in it is used.
-const REV_VERSION: u8 = 2;
-const REV_HEADER_LEN: usize = 8;
+pub const STORE_DIR: &str = "bolt-b3";
+const STORE_MAGIC: &[u8; 4] = b"BBRV";
+const STORE_VERSION: u8 = 3;
+const STORE_HEADER_LEN: usize = 8;
+const STORE_CHECKSUM_LEN: usize = 32;
+const STORE_CHECKSUM_CTX: &str = "bolt-bridge digest shard v3";
+const INDEX_COMMIT_MESSAGE: &str = "\n\ngit-bolt index v3 (b31)\n";
 pub const ALL_COMMITS: &[&str] = &["rev-list", "--branches", "--tags"];
-/// What the commit of an index ends in.
-const INDEX_MESSAGE: &str = "\n\ngit-bolt index v3 (b31)\n";
-const REV_CHECKSUM_LEN: usize = 32;
-const REV_CHECKSUM_CTX: &str = "bolt-bridge reverse shard v2";
 
-fn is_of_version_1(raw: &[u8]) -> bool {
-    raw.starts_with(REV_MAGIC) && raw.get(4) == Some(&1)
-}
-
-fn encode_rev_shard(fmt: ObjectFormat, shard: u8, rows: &[(Vec<u8>, [u8; 32])]) -> Vec<u8> {
+fn encode_shard_file(fmt: ObjectFormat, shard: u8, rows: &[(Vec<u8>, B3Digest)]) -> Vec<u8> {
     let tail_len = fmt.oid_len() - 1;
     let stride = tail_len + 32;
-    let mut buf = Vec::with_capacity(REV_HEADER_LEN + rows.len() * stride + REV_CHECKSUM_LEN);
-    buf.extend_from_slice(REV_MAGIC);
-    buf.push(REV_VERSION);
+    let mut buf = Vec::with_capacity(STORE_HEADER_LEN + rows.len() * stride + STORE_CHECKSUM_LEN);
+    buf.extend_from_slice(STORE_MAGIC);
+    buf.push(STORE_VERSION);
     buf.push(fmt.oid_len() as u8);
     buf.push(shard);
     buf.push(0);
@@ -42,28 +38,28 @@ fn encode_rev_shard(fmt: ObjectFormat, shard: u8, rows: &[(Vec<u8>, [u8; 32])]) 
         buf.extend_from_slice(tail);
         buf.extend_from_slice(digest);
     }
-    let mac = hash_with_context(REV_CHECKSUM_CTX, &buf);
+    let mac = hash_with_context(STORE_CHECKSUM_CTX, &buf);
     buf.extend_from_slice(&mac);
     buf
 }
 
-fn decode_rev_shard_checked<'a>(raw: &'a [u8], fmt: ObjectFormat, shard: u8, label: &str) -> Result<&'a [u8], BridgeError> {
-    if raw.len() < REV_HEADER_LEN + REV_CHECKSUM_LEN {
-        return Err(BridgeError::corrupt_store(format!("{label} shard {shard:02x}: truncated ({} bytes)", raw.len())));
+fn decode_shard_checked<'a>(raw: &'a [u8], fmt: ObjectFormat, shard: u8) -> Result<&'a [u8], BridgeError> {
+    if raw.len() < STORE_HEADER_LEN + STORE_CHECKSUM_LEN {
+        return Err(BridgeError::corrupt_store(format!("{STORE_DIR} shard {shard:02x}: truncated ({} bytes)", raw.len())));
     }
-    let (body, mac) = raw.split_at(raw.len() - REV_CHECKSUM_LEN);
-    if &body[0..4] != REV_MAGIC || body[4] != REV_VERSION || body[5] != fmt.oid_len() as u8 || body[6] != shard || body[7] != 0 {
-        return Err(BridgeError::corrupt_store(format!("{label} shard {shard:02x}: invalid header")));
+    let (body, mac) = raw.split_at(raw.len() - STORE_CHECKSUM_LEN);
+    if &body[0..4] != STORE_MAGIC || body[4] != STORE_VERSION || body[5] != fmt.oid_len() as u8 || body[6] != shard || body[7] != 0 {
+        return Err(BridgeError::corrupt_store(format!("{STORE_DIR} shard {shard:02x}: invalid header")));
     }
-    let expected = hash_with_context(REV_CHECKSUM_CTX, body);
+    let expected = hash_with_context(STORE_CHECKSUM_CTX, body);
     if mac != expected.as_slice() {
-        return Err(BridgeError::corrupt_store(format!("{label} shard {shard:02x}: BLAKE3 checksum mismatch")));
+        return Err(BridgeError::corrupt_store(format!("{STORE_DIR} shard {shard:02x}: BLAKE3 checksum mismatch")));
     }
-    let payload = &body[REV_HEADER_LEN..];
+    let payload = &body[STORE_HEADER_LEN..];
     let tail_len = fmt.oid_len() - 1;
     let stride = tail_len + 32;
     if !payload.len().is_multiple_of(stride) {
-        return Err(BridgeError::corrupt_store(format!("{label} shard {shard:02x}: payload length {} not divisible by {stride}", payload.len())));
+        return Err(BridgeError::corrupt_store(format!("{STORE_DIR} shard {shard:02x}: payload length {} not divisible by {stride}", payload.len())));
     }
     let mut prev_tail: Option<&[u8]> = None;
     for chunk in payload.chunks_exact(stride) {
@@ -71,7 +67,7 @@ fn decode_rev_shard_checked<'a>(raw: &'a [u8], fmt: ObjectFormat, shard: u8, lab
         if let Some(prev) = prev_tail
             && tail <= prev
         {
-            return Err(BridgeError::corrupt_store(format!("{label} shard {shard:02x}: non-ascending or duplicate OID row")));
+            return Err(BridgeError::corrupt_store(format!("{STORE_DIR} shard {shard:02x}: non-ascending or duplicate OID row")));
         }
         prev_tail = Some(tail);
     }
@@ -99,47 +95,65 @@ fn binary_search_payload(payload: &[u8], oid: GitOid) -> Option<[u8; 32]> {
     None
 }
 
-/// Per-session verified shard cache keyed by `(repo, subdir, fmt, shard)` so cross-store
-/// or cross-format aliasing is impossible.
-#[derive(Default)]
-pub struct ShardCache {
-    shards: HashMap<(PathBuf, String, ObjectFormat, u8), Option<Vec<u8>>>,
+/// Per-repository verified shard cache for `<repo>/bolt-b3/{00..ff}`.
+/// Bound at construction to one `(repo_dir, fmt)` so cross-repo or cross-format aliasing is unwriteable.
+pub struct DigestCache {
+    dir: PathBuf,
+    fmt: ObjectFormat,
+    shards: [Option<Option<Vec<u8>>>; 256],
 }
 
-impl ShardCache {
-    pub fn lookup(&mut self, repo: &Path, subdir: &str, oid: GitOid) -> Result<Option<[u8; 32]>, BridgeError> {
+impl DigestCache {
+    pub fn new(repo: &Repo) -> Self {
+        Self::for_dir(repo.dir(), repo.fmt())
+    }
+
+    pub(crate) fn for_dir(repo_dir: &Path, fmt: ObjectFormat) -> Self {
+        Self { dir: repo_dir.join(STORE_DIR), fmt, shards: std::array::from_fn(|_| None) }
+    }
+
+    pub fn lookup(&mut self, oid: GitOid) -> Result<Option<B3Digest>, BridgeError> {
+        if oid.format() != self.fmt {
+            return Err(BridgeError::corrupt_store(format!("object format mismatch reading {STORE_DIR}")));
+        }
         let shard = oid.as_bytes()[0];
-        let key = (repo.to_path_buf(), subdir.to_owned(), oid.format(), shard);
-        if !self.shards.contains_key(&key) {
-            let dir = repo.join(subdir);
-            refuse_symlink(&dir)?;
-            let p = dir.join(format!("{shard:02x}"));
+        let slot = &mut self.shards[shard as usize];
+        if slot.is_none() {
+            refuse_symlink(&self.dir)?;
+            let p = self.dir.join(format!("{shard:02x}"));
             refuse_symlink(&p)?;
-            let entry = if p.exists() {
+            let loaded = if p.exists() {
                 let raw = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
-                if is_of_version_1(&raw) { None } else { Some(decode_rev_shard_checked(&raw, oid.format(), shard, subdir)?.to_vec()) }
+                Some(decode_shard_checked(&raw, self.fmt, shard)?.to_vec())
             } else {
                 None
             };
-            self.shards.insert(key.clone(), entry);
+            *slot = Some(loaded);
         }
-        Ok(self.shards[&key].as_deref().and_then(|payload| binary_search_payload(payload, oid)))
+        Ok(slot.as_ref().and_then(|opt| opt.as_deref()).and_then(|payload| binary_search_payload(payload, oid)))
     }
 }
 
-/// Crash-only sharded KV persistence: decodes, conflict-checks, and encodes ALL dirty shards
-/// in memory first before writing any shard atomically via sibling temp+rename.
-fn save_sharded_kv(repo: &Path, subdir: &str, fmt: ObjectFormat, entries: &[(GitOid, [u8; 32])], rebuild: bool) -> Result<(), BridgeError> {
-    let dir = repo.join(subdir);
+/// Crash-only monotonic union into `<repo>/bolt-b3/{00..ff}`: decodes, conflict-checks,
+/// and encodes all dirty shards in memory before writing any shard atomically.
+pub fn save_digest_entries(repo: &Repo, entries: &[(GitOid, B3Digest)]) -> Result<(), BridgeError> {
+    save_digest_entries_in(repo.dir(), repo.fmt(), entries)
+}
+
+fn save_digest_entries_in(repo_dir: &Path, fmt: ObjectFormat, entries: &[(GitOid, B3Digest)]) -> Result<(), BridgeError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let dir = repo_dir.join(STORE_DIR);
     refuse_symlink(&dir)?;
     fs::create_dir_all(&dir).map_err(|e| BridgeError::general(format!("create {}: {e}", dir.display())))?;
     let tail_len = fmt.oid_len() - 1;
     let stride = tail_len + 32;
 
-    let mut by_shard: BTreeMap<u8, Vec<(Vec<u8>, [u8; 32])>> = BTreeMap::new();
+    let mut by_shard: BTreeMap<u8, Vec<(Vec<u8>, B3Digest)>> = BTreeMap::new();
     for &(oid, val) in entries {
         if oid.format() != fmt {
-            return Err(BridgeError::corrupt_store(format!("object format mismatch writing {subdir}")));
+            return Err(BridgeError::corrupt_store(format!("object format mismatch writing {STORE_DIR}")));
         }
         let b = oid.as_bytes();
         by_shard.entry(b[0]).or_default().push((b[1..].to_vec(), val));
@@ -150,9 +164,9 @@ fn save_sharded_kv(repo: &Path, subdir: &str, fmt: ObjectFormat, entries: &[(Git
         let p = dir.join(format!("{shard:02x}"));
         refuse_symlink(&p)?;
         let mut merged = added.clone();
-        if !rebuild && p.exists() {
+        if p.exists() {
             let prev = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
-            let payload = if is_of_version_1(&prev) { &[] } else { decode_rev_shard_checked(&prev, fmt, shard, subdir)? };
+            let payload = decode_shard_checked(&prev, fmt, shard)?;
             for chunk in payload.chunks_exact(stride) {
                 let mut d = [0u8; 32];
                 d.copy_from_slice(&chunk[tail_len..]);
@@ -160,14 +174,14 @@ fn save_sharded_kv(repo: &Path, subdir: &str, fmt: ObjectFormat, entries: &[(Git
             }
         }
         merged.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut deduped: Vec<(Vec<u8>, [u8; 32])> = Vec::with_capacity(merged.len());
+        let mut deduped: Vec<(Vec<u8>, B3Digest)> = Vec::with_capacity(merged.len());
         for row in merged {
             if let Some(last) = deduped.last()
                 && last.0 == row.0
             {
                 if last.1 != row.1 {
                     return Err(BridgeError::verification(format!(
-                        "{subdir} shard {shard:02x}: conflicting BLAKE3 digests for same Git OID ({} vs {})",
+                        "{STORE_DIR} shard {shard:02x}: conflicting BLAKE3 digests for same Git OID ({} vs {})",
                         Digest::new(last.1),
                         Digest::new(row.1)
                     )));
@@ -176,47 +190,22 @@ fn save_sharded_kv(repo: &Path, subdir: &str, fmt: ObjectFormat, entries: &[(Git
             }
             deduped.push(row);
         }
-        ready_writes.push((p, encode_rev_shard(fmt, shard, &deduped)));
+        ready_writes.push((p, encode_shard_file(fmt, shard, &deduped)));
     }
 
     for (p, encoded) in &ready_writes {
         atomic_write_bytes(p, encoded)?;
     }
-
-    if rebuild {
-        for shard in 0u8..=255 {
-            if !by_shard.contains_key(&shard) {
-                let p = dir.join(format!("{shard:02x}"));
-                refuse_symlink(&p)?;
-                if p.exists() {
-                    let _ = fs::remove_file(&p);
-                }
-            }
-        }
-    }
     Ok(())
 }
 
-pub fn save_rev_map_entries(repo: &Path, fmt: ObjectFormat, entries: &[(GitOid, B3Digest)], rebuild: bool) -> Result<(), BridgeError> {
-    save_sharded_kv(repo, "bolt-rev", fmt, entries, rebuild)
-}
-
-#[cfg(test)]
-fn lookup_rev(repo: &Path, oid: GitOid) -> Result<Option<B3Digest>, BridgeError> {
-    ShardCache::default().lookup(repo, "bolt-rev", oid)
-}
-
-pub fn save_obj_b3_entries(repo: &Path, fmt: ObjectFormat, entries: &[(GitOid, B3Digest)], rebuild: bool) -> Result<(), BridgeError> {
-    save_sharded_kv(repo, "bolt-obj-b3", fmt, entries, rebuild)
-}
-
-pub fn count_rev_entries(repo: &Path, subdir: &str, fmt: ObjectFormat) -> Result<(usize, usize), BridgeError> {
-    let dir = repo.join(subdir);
+pub fn count_digest_entries(repo: &Repo) -> Result<(usize, usize), BridgeError> {
+    let dir = repo.dir().join(STORE_DIR);
     refuse_symlink(&dir)?;
     if !dir.exists() {
         return Ok((0, 0));
     }
-    let stride = (fmt.oid_len() - 1) + 32;
+    let stride = (repo.fmt().oid_len() - 1) + 32;
     let (mut shards, mut rows) = (0usize, 0usize);
     for shard in 0u8..=255 {
         let p = dir.join(format!("{shard:02x}"));
@@ -225,10 +214,7 @@ pub fn count_rev_entries(repo: &Path, subdir: &str, fmt: ObjectFormat) -> Result
             continue;
         }
         let raw = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
-        if is_of_version_1(&raw) {
-            continue;
-        }
-        let payload = decode_rev_shard_checked(&raw, fmt, shard, subdir)?;
+        let payload = decode_shard_checked(&raw, repo.fmt(), shard)?;
         shards += 1;
         rows += payload.len() / stride;
     }
@@ -249,121 +235,138 @@ pub fn lookup_index(reader: &mut BatchReader, fmt: ObjectFormat, idx_commit: Git
     Ok(rows.get(at).filter(|row| row.digest == digest).map(|row| row.oid))
 }
 
-/// The index of a repository, unless there is none, or one with the digests of `git-bolt` 5.
-pub fn current_index(repo: &Repo) -> Result<Option<GitOid>, BridgeError> {
-    let Some(index) = repo.resolve_direct_ref(INDEX_REF)? else { return Ok(None) };
-    let is_new = repo.reader()?.read_object(&index.to_hex())?.is_some_and(|(kind, raw)| kind == "commit" && raw.ends_with(INDEX_MESSAGE.as_bytes()));
-    Ok(is_new.then_some(index))
+fn read_index_tree_shards(reader: &mut BatchReader, fmt: ObjectFormat, idx_commit: GitOid) -> Result<BTreeMap<u8, GitOid>, BridgeError> {
+    let (kind, raw) =
+        reader.read_object(&idx_commit.to_hex())?.ok_or_else(|| BridgeError::corrupt_store(format!("missing index commit {}", idx_commit.to_hex())))?;
+    if kind != "commit" {
+        return Err(BridgeError::corrupt_store(format!("refs/bolt/index is {kind}, expected commit")));
+    }
+    let parsed = parse_commit_raw(&raw, fmt).map_err(|e| BridgeError::corrupt_store(format!("invalid index commit: {e}")))?;
+    let (tkind, traw) =
+        reader.read_object(&parsed.tree.to_hex())?.ok_or_else(|| BridgeError::corrupt_store(format!("missing index tree {}", parsed.tree.to_hex())))?;
+    if tkind != "tree" {
+        return Err(BridgeError::corrupt_store(format!("index root {} is {tkind}, expected tree", parsed.tree.to_hex())));
+    }
+    let mut shards = BTreeMap::new();
+    for ent in parse_raw_tree(&traw, fmt).map_err(|e| BridgeError::corrupt_store(format!("invalid index tree: {e}")))? {
+        if ent.mode.bits() == 0o100644
+            && ent.name.len() == 2
+            && ent.name.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && let Ok(s) = std::str::from_utf8(&ent.name)
+            && let Ok(sb) = u8::from_str_radix(s, 16)
+        {
+            shards.insert(sb, ent.oid);
+        }
+    }
+    Ok(shards)
 }
 
-/// The same, but then this makes one of all commits that branches and tags lead to. No ref leads to it yet.
-pub fn index_or_new(repo: &Repo) -> Result<GitOid, BridgeError> {
-    match current_index(repo)? {
-        Some(index) => Ok(index),
-        None => build_index_commit(repo, None, &rows_of(repo, &repo.run(ALL_COMMITS, None)?)?, true),
+/// Return the repository's `refs/bolt/index` OID if it is a valid `git-bolt 6` (`GBIX` v3) index.
+/// Returns `Ok(None)` if absent OR if it is a legacy `git-bolt <= 5` (`GBIX` version `< 3`) index
+/// so callers cleanly rebuild a `v3` index. Fails closed (`CorruptStore`) on damaged shards.
+pub fn current_index(repo: &Repo, reader: &mut BatchReader) -> Result<Option<GitOid>, BridgeError> {
+    let Some(idx) = repo.resolve_direct_ref(INDEX_REF)? else {
+        return Ok(None);
+    };
+    let shards = read_index_tree_shards(reader, repo.fmt(), idx)?;
+    let Some((&first_sb, &first_oid)) = shards.iter().next() else {
+        return Ok(Some(idx));
+    };
+    let (kind, raw) = reader.read_object(&first_oid.to_hex())?.ok_or_else(|| BridgeError::corrupt_store(format!("missing index shard {first_sb:02x}")))?;
+    if kind != "blob" {
+        return Err(BridgeError::corrupt_store(format!("index shard {first_sb:02x} is {kind}, expected blob")));
+    }
+    if raw.starts_with(b"GBIX") && raw.get(4).is_some_and(|&v| v < 3) {
+        return Ok(None);
+    }
+    decode_shard(&raw, repo.fmt(), first_sb).map_err(|e| BridgeError::corrupt_store(format!("index shard {first_sb:02x}: {e}")))?;
+    Ok(Some(idx))
+}
+
+/// Return the existing valid v3 index OID, or build one from all branches & tags
+/// (without mutating `refs/bolt/index` yet).
+pub fn index_or_new(repo: &Repo, reader: &mut BatchReader) -> Result<GitOid, BridgeError> {
+    match current_index(repo, reader)? {
+        Some(idx) => Ok(idx),
+        None => {
+            let rows = rows_of(repo, &repo.run(ALL_COMMITS, None)?)?;
+            build_index_commit(repo, reader, None, &rows, true)
+        }
     }
 }
 
-/// The commits that `git rev-list` found, with their digests. Those that are not in `bolt-rev` are computed, and are there then.
+/// Return `IndexRow`s for every commit OID listed in `rev_list`, using `<repo>/bolt-b3/`
+/// when present and computing & persisting any missing commit digests via `git-bolt`.
 pub fn rows_of(repo: &Repo, rev_list: &[u8]) -> Result<Vec<IndexRow>, BridgeError> {
     let mut opened = GitRepo::open(Some(repo.dir()))?;
     let mut verifier = Verifier::new(&mut opened, false);
-    let (mut known, mut rows, mut computed) = (ShardCache::default(), Vec::new(), Vec::new());
+    let mut cache = DigestCache::new(repo);
+    let mut rows = Vec::new();
+    let mut computed = Vec::new();
     for line in String::from_utf8_lossy(rev_list).lines() {
-        let oid = GitOid::from_hex(line, repo.fmt())?;
-        let digest = match known.lookup(repo.dir(), "bolt-rev", oid)? {
-            Some(digest) => digest,
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let oid = GitOid::from_hex(trimmed, repo.fmt())?;
+        let digest = match cache.lookup(oid)? {
+            Some(d) => d,
             None => {
-                let digest = verifier.digest(&oid, Scope::Commit, Format::B31).map_err(BoltError::from)?;
-                computed.push((oid, digest));
-                digest
+                let d = verifier.digest(&oid, Scope::Commit, Format::B31).map_err(BoltError::from)?;
+                computed.push((oid, d));
+                d
             }
         };
         rows.push(IndexRow { digest, oid });
     }
-    save_rev_map_entries(repo.dir(), repo.fmt(), &computed, false)?;
+    save_digest_entries(repo, &computed)?;
     Ok(rows)
 }
 
-/// Build the files, the directory and the commit of an index (`SPEC.md` §6 of `git-bolt`) in `repo`, WITHOUT mutating
-/// `refs/bolt/index`!
-/// Callers stage the returned commit OID inside their atomic `update_refs_atomic` transaction
-/// alongside application refs.
-pub fn build_index_commit(repo: &Repo, existing_idx: Option<GitOid>, new_rows: &[IndexRow], rebuild: bool) -> Result<GitOid, BridgeError> {
+/// Build the shard blobs, root tree, and commit of `refs/bolt/index` (`SPEC.md` §6 of `git-bolt` 6)
+/// purely via crash-only loose objects (zero subprocesses, zero temp directories), WITHOUT
+/// mutating `refs/bolt/index`. Callers stage the returned OID in their atomic ref transaction.
+pub fn build_index_commit(
+    repo: &Repo,
+    reader: &mut BatchReader,
+    existing_idx: Option<GitOid>,
+    new_rows: &[IndexRow],
+    rebuild: bool,
+) -> Result<GitOid, BridgeError> {
     let fmt = repo.fmt();
-    let mut shards: BTreeMap<u8, GitOid> = BTreeMap::new();
-    if !rebuild && let Some(idx) = existing_idx {
-        let ls = repo.run(&["ls-tree", "--full-tree", "-z", &idx.to_hex()], None)?;
-        for rec in ls.split(|&b| b == 0) {
-            if rec.is_empty() {
-                continue;
-            }
-            let Some(tab) = rec.iter().position(|&b| b == b'\t') else { continue };
-            let name = &rec[tab + 1..];
-            if name.len() != 2 || !name.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-                continue;
-            }
-            let Ok(name_s) = std::str::from_utf8(name) else { continue };
-            let Ok(sb) = u8::from_str_radix(name_s, 16) else { continue };
-            let meta = std::str::from_utf8(&rec[..tab]).map_err(|_| BridgeError::corrupt_store("non-utf8 ls-tree record in refs/bolt/index"))?;
-            let parts: Vec<&str> = meta.split_whitespace().collect();
-            if parts.len() == 3 && parts[0] == "100644" && parts[1] == "blob" {
-                shards.insert(sb, GitOid::from_hex(parts[2], fmt).map_err(BridgeError::corrupt_store)?);
-            }
-        }
-    }
+    let mut shards: BTreeMap<u8, GitOid> = if !rebuild && let Some(idx) = existing_idx { read_index_tree_shards(reader, fmt, idx)? } else { BTreeMap::new() };
 
     let mut dirty: BTreeMap<u8, Vec<IndexRow>> = BTreeMap::new();
     for &r in new_rows {
         dirty.entry(r.digest[0]).or_default().push(r);
     }
 
-    let mut reader = if !dirty.is_empty() && !shards.is_empty() { Some(repo.reader()?) } else { None };
-    let tmp = TempDir::create("bolt-bridge-gbix")?;
-    let mut written_shards = Vec::with_capacity(dirty.len());
-    let mut paths_in = Vec::with_capacity(dirty.len() * 64);
     for (sb, mut rows) in dirty {
         if let Some(&prev_oid) = shards.get(&sb) {
-            let (_, raw) = reader
-                .as_mut()
-                .expect("reader present")
-                .read_object(&prev_oid.to_hex())?
-                .ok_or_else(|| BridgeError::corrupt_store(format!("missing index shard {sb:02x}")))?;
+            let (_, raw) = reader.read_object(&prev_oid.to_hex())?.ok_or_else(|| BridgeError::corrupt_store(format!("missing index shard {sb:02x}")))?;
             let mut prev = decode_shard(&raw, fmt, sb).map_err(|e| BridgeError::corrupt_store(e.to_string()))?;
             prev.append(&mut rows);
             rows = prev;
         }
         let encoded = encode_shard(fmt, sb, &rows).map_err(|e| BridgeError::general(e.to_string()))?;
-        let p = tmp.path().join(format!("{sb:02x}"));
-        fs::write(&p, &encoded).map_err(|e| BridgeError::general(format!("write temp shard: {e}")))?;
-        written_shards.push(sb);
-        paths_in.extend_from_slice(p.to_string_lossy().as_bytes());
-        paths_in.push(b'\n');
+        let blob_oid = repo.write_loose("blob", &encoded)?;
+        shards.insert(sb, blob_oid);
     }
-    drop(reader);
 
-    if !written_shards.is_empty() {
-        let out = repo.run(&["hash-object", "-w", "--no-filters", "--stdin-paths"], Some(&paths_in))?;
-        let out_str = String::from_utf8_lossy(&out);
-        let lines: Vec<&str> = out_str.lines().collect();
-        if lines.len() != written_shards.len() {
-            return Err(BridgeError::general(format!("hash-object returned {} OIDs for {} index shards", lines.len(), written_shards.len())));
-        }
-        for (sb, line) in written_shards.into_iter().zip(lines) {
-            shards.insert(sb, GitOid::from_hex(line.trim(), fmt).map_err(BridgeError::general)?);
-        }
-    }
-    drop(tmp);
+    // `"00".."ff"` ASCII byte order is identical to `u8` ascending order in `BTreeMap`.
+    let mode_file = TreeMode::parse(b"100644")?;
+    let hex_names: Vec<[u8; 2]> = shards.keys().map(|&sb| [hex_nibble(sb >> 4), hex_nibble(sb & 0x0f)]).collect();
+    let tree_entries: Vec<(TreeMode, &[u8], GitOid)> = shards.values().zip(&hex_names).map(|(&oid, name)| (mode_file, name.as_slice(), oid)).collect();
+    let root_tree = repo.write_loose("tree", &encode_raw_tree(&tree_entries))?;
+    let commit_raw = format!(
+        "tree {}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000{INDEX_COMMIT_MESSAGE}",
+        root_tree.to_hex()
+    );
+    repo.write_loose("commit", commit_raw.as_bytes())
+}
 
-    let mut tree_in = String::with_capacity(shards.len() * 64);
-    for (&sb, oid) in &shards {
-        tree_in.push_str(&format!("100644 blob {}\t{sb:02x}\n", oid.to_hex()));
-    }
-    let root_tree = GitOid::from_hex(String::from_utf8_lossy(&repo.run(&["mktree"], Some(tree_in.as_bytes()))?).trim(), fmt).map_err(BridgeError::general)?;
-    let commit_raw =
-        format!("tree {}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000{INDEX_MESSAGE}", root_tree.to_hex());
-    GitOid::from_hex(String::from_utf8_lossy(&repo.run(&["hash-object", "-t", "commit", "-w", "--stdin"], Some(commit_raw.as_bytes()))?).trim(), fmt)
-        .map_err(BridgeError::general)
+const fn hex_nibble(v: u8) -> u8 {
+    if v < 10 { b'0' + v } else { b'a' + (v - 10) }
 }
 
 #[cfg(test)]
@@ -371,31 +374,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rev_shard_roundtrip_and_tamper_detection() {
-        let td = TempDir::create("rev-shard-test").unwrap();
+    fn digest_shard_roundtrip_conflict_and_tamper_detection() {
+        let base = std::env::temp_dir().join(format!("bolt-b3-shard-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
         let o1 = GitOid::from_hex(&"ab".repeat(20), ObjectFormat::Sha1).unwrap();
         let o2 = GitOid::from_hex(&format!("ab{}", "cd".repeat(19)), ObjectFormat::Sha1).unwrap();
         let (h1, h2) = ([0x11; 32], [0x22; 32]);
-        save_rev_map_entries(td.path(), ObjectFormat::Sha1, &[(o2, h2), (o1, h1)], true).unwrap();
-        assert_eq!(lookup_rev(td.path(), o1).unwrap(), Some(h1));
-        assert_eq!(lookup_rev(td.path(), o2).unwrap(), Some(h2));
+        save_digest_entries_in(&base, ObjectFormat::Sha1, &[(o2, h2), (o1, h1)]).unwrap();
+        let mut cache = DigestCache::for_dir(&base, ObjectFormat::Sha1);
+        assert_eq!(cache.lookup(o1).unwrap(), Some(h1));
+        assert_eq!(cache.lookup(o2).unwrap(), Some(h2));
 
-        let err = save_rev_map_entries(td.path(), ObjectFormat::Sha1, &[(o1, [0x99; 32])], false).unwrap_err();
+        let err = save_digest_entries_in(&base, ObjectFormat::Sha1, &[(o1, [0x99; 32])]).unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Verification);
 
-        let shard_path = td.path().join("bolt-rev/ab");
-        let mut bytes = fs::read(&shard_path).unwrap();
-        bytes[10] ^= 0x01;
-        fs::write(&shard_path, &bytes).unwrap();
-        let err = lookup_rev(td.path(), o1).unwrap_err();
-        assert_eq!(err.kind(), crate::error::ErrorKind::CorruptStore);
+        let shard_path = base.join("bolt-b3/ab");
+        let orig = fs::read(&shard_path).unwrap();
+        let mut tampered = orig.clone();
+        tampered[10] ^= 0x01;
+        fs::write(&shard_path, &tampered).unwrap();
+        assert_eq!(DigestCache::for_dir(&base, ObjectFormat::Sha1).lookup(o1).unwrap_err().kind(), crate::error::ErrorKind::CorruptStore);
 
-        // One of version 1 has the digests of git-bolt 5, so it counts for nothing, and is replaced.
-        bytes[4] = 1;
-        fs::write(&shard_path, &bytes).unwrap();
-        assert_eq!(lookup_rev(td.path(), o1).unwrap(), None);
-        assert_eq!(count_rev_entries(td.path(), "bolt-rev", ObjectFormat::Sha1).unwrap(), (0, 0));
-        save_rev_map_entries(td.path(), ObjectFormat::Sha1, &[(o2, [0x33; 32])], false).unwrap();
-        assert_eq!([o1, o2].map(|oid| lookup_rev(td.path(), oid).unwrap()), [None, Some([0x33; 32])]);
+        let mut bad_ver = orig;
+        bad_ver[4] = 1;
+        fs::write(&shard_path, &bad_ver).unwrap();
+        assert_eq!(DigestCache::for_dir(&base, ObjectFormat::Sha1).lookup(o1).unwrap_err().kind(), crate::error::ErrorKind::CorruptStore);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -41,7 +41,7 @@ Git has supported native SHA-256 repositories (`git init --object-format=sha256`
 
 **[Live Fleet Dashboard → `servil-software-factory.github.io/bolt-bridge`](https://servil-software-factory.github.io/bolt-bridge/)**
 
-We run [`tools/mirror_ci.py`](tools/mirror_ci.py) (driving standard `bolt-bridge migrate`, `sync`, and `verify`) continuously on GitHub Actions to bridge real, high-traffic open-source repositories from upstream SHA-1 into native SHA-256 — verifying 100% canonical BLAKE3 parity, `git bolt index fetch`, and a live simultaneous SHA-1 vs. SHA-256 push + CAS race canary on every run:
+We run [`tools/mirror_ci.py`](tools/mirror_ci.py) (driving standard `bolt-bridge sync` and `verify`) continuously on GitHub Actions to bridge real, high-traffic open-source repositories from upstream SHA-1 into native SHA-256 — verifying 100% canonical BLAKE3 parity and `git bolt index fetch` on every run:
 
 | Upstream Project | Live Mirror Repository | Live Dashboard | Scale |
 |---|---|---|---|
@@ -77,17 +77,15 @@ Requires **Git 2.45+** (Git 2.54+ recommended if clients also use `git-bolt`) an
 # 1. Build bolt-bridge
 cargo build --locked --release
 
-# 2. Initialize & wire a paired SHA-1 + SHA-256 bare server pair
-#    (lockfile defaults deterministically to /srv/git/app-sha1.git/bolt-bridge.lock)
+# 2. Initialize, bulk-sync all existing branches & tags (Packfile v2 + delta repack),
+#    and install hooks on a paired SHA-1 + SHA-256 bare server pair in ONE command
 bolt-bridge init-pair /srv/git/app-sha1.git /srv/git/app-sha256.git
 
-# 3. Migrate all existing branches and tags from SHA-1 into native SHA-256
-#    (unified multi-core Packfile v2 engine; scales cleanly from small repos to monorepos)
-bolt-bridge migrate /srv/git/app-sha1.git /srv/git/app-sha256.git --all
-
-# 4. Independently verify 100% canonical 256-bit BLAKE3 parity across every ref
+# 3. Independently verify 100% canonical 256-bit BLAKE3 parity across every ref
 bolt-bridge verify /srv/git/app-sha1.git /srv/git/app-sha256.git
 ```
+
+For one-way shadow mirroring without hooks, run `bolt-bridge sync /srv/git/app-sha1.git /srv/git/app-sha256.git --all --prune` (auto-creates a missing opposite-format destination, uses the Packfile v2 bulk engine on cold peers and incremental delta translation on warm peers, and refuses non-fast-forward overwrites without `--force`).
 
 Now both endpoints are live:
 - Existing SHA-1 users keep pushing to `/srv/git/app-sha1.git` — every commit and tag appears atomically on `/srv/git/app-sha256.git` in ~60 ms.
@@ -101,7 +99,8 @@ See [`MIGRATION-GUIDE.md`](MIGRATION-GUIDE.md) for the complete phased team migr
 
 - **Foreign commit & tag signatures (`gpgsig`, `gpgsig-sha256`, PGP/SSH tag signatures):** Git signs raw commit/tag payloads containing native SHA-1 or SHA-256 tree and parent OIDs. A SHA-1 signature cannot verify over SHA-256 OIDs (or vice versa). `bolt-bridge` keeps foreign signatures just as Git's own conversion does, so that they come back byte for byte on the way back, but they cannot be verified on the opposite side. What can be verified on both sides is the BLAKE3 digest, which `git-bolt` leaves signatures out of: a tag that states it in its name or message is right for both.
 - **Submodule gitlinks (`160000`):** A 20-byte SHA-1 submodule OID is invalid in a native SHA-256 Git tree and has no format-independent canonical BLAKE3 identity without a separate submodule mapping protocol. `bolt-bridge` fails closed with exit code `1`, naming the exact submodule path and commit OID, so canonical 256-bit BLAKE3 verification is never weakened or bypassed.
-- **Same-host peering:** `hook pre-receive` requires both bare repositories to be reachable on the same host (or shared POSIX filesystem with advisory file locking) via the shared lockfile (default `<sha1-repo>/bolt-bridge.lock`). For mirroring an external SHA-1 forge (like GitHub) into native SHA-256, use `bolt-bridge sync` (or [`tools/mirror_ci.py`](tools/mirror_ci.py)).
+- **Two-repository transaction boundary:** Under the shared pair lock (`<sha1-repo>/bolt-bridge.lock`), `pre-receive` commits all peer refs + `refs/bolt/index` inside one atomic `git update-ref --stdin` transaction on the peer repository before returning `0` so Git commits the local repository's refs. Git cannot execute a single cross-repository filesystem transaction across two separate bare repos: if the receiving Git process crashes or hits disk-full *after* `pre-receive` returns `0` and *before* updating local refs, the peer is briefly ahead on that ref — retrying the same `git push` (or running `bolt-bridge sync <peer> <local>`) heals the pair back into exact parity automatically.
+- **Same-host peering:** `hook pre-receive` requires both bare repositories to be reachable on the same host (or shared POSIX filesystem with advisory file locking) via `<sha1-repo>/bolt-bridge.lock`. For mirroring an external SHA-1 forge (like GitHub) into native SHA-256, use `bolt-bridge sync` (or [`tools/mirror_ci.py`](tools/mirror_ci.py)).
 
 ---
 

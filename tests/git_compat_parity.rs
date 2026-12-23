@@ -4,126 +4,21 @@
 //! across plain commits, SSH-signed commits, signed tags (normal, empty-message, multiline),
 //! `mergetag` merges (normal, empty-message, nested `type tag`, octopus), and descendants.
 
-use git_bolt::git::resolve_real_git;
+mod common;
+
+use common::{TestDir, bridge_ok, git_in, git_raw, git_raw_in};
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TestDir(PathBuf);
-impl TestDir {
-    fn create(label: &str) -> Self {
-        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("bolt-bridge-compat-{label}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn git_raw(dir: &Path, home: &Path, args: &[&str]) -> Output {
-    let real_git = resolve_real_git().expect("resolve git");
-    let empty_cfg = home.join("empty-gitconfig");
-    let _ = fs::create_dir_all(home);
-    if !empty_cfg.exists() {
-        let _ = fs::write(&empty_cfg, "");
-    }
-    Command::new(real_git)
-        .args(args)
-        .current_dir(dir)
-        .env("HOME", home)
-        .env("GIT_CONFIG_GLOBAL", &empty_cfg)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_BOLT_SKIP_HOOK", "1")
-        .env("GIT_AUTHOR_NAME", "Bridge Test")
-        .env("GIT_AUTHOR_EMAIL", "bridge@example.org")
-        .env("GIT_COMMITTER_NAME", "Bridge Test")
-        .env("GIT_COMMITTER_EMAIL", "bridge@example.org")
-        .output()
-        .expect("run git")
-}
+use std::path::Path;
+use std::process::Command;
 
 fn git(dir: &Path, home: &Path, args: &[&str]) -> String {
-    let out = git_raw(dir, home, args);
-    assert!(
-        out.status.success(),
-        "git {:?} in {} failed:\nstdout: {}\nstderr: {}",
-        args,
-        dir.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    common::git(dir, home, args).trim().to_owned()
 }
 
 fn copy_raw_obj(src_repo: &Path, dst_repo: &Path, home: &Path, kind: &str, rev: &str) {
-    let real_git = resolve_real_git().expect("resolve git");
-    let empty_cfg = home.join("empty-gitconfig");
-    let raw = Command::new(&real_git)
-        .args(["cat-file", kind, rev])
-        .current_dir(src_repo)
-        .env("HOME", home)
-        .env("GIT_CONFIG_GLOBAL", &empty_cfg)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
-        .unwrap();
+    let raw = git_raw_in(src_repo, home, &["cat-file", kind, rev], None);
     assert!(raw.status.success(), "cat-file {kind} {rev} failed: {}", String::from_utf8_lossy(&raw.stderr));
-    let mut child = Command::new(&real_git)
-        .args(["hash-object", "-w", "-t", kind, "--stdin"])
-        .current_dir(dst_repo)
-        .env("HOME", home)
-        .env("GIT_CONFIG_GLOBAL", &empty_cfg)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(&raw.stdout).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "hash-object {kind} {rev} in {} failed:\nstdout: {}\nstderr: {}",
-        dst_repo.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-}
-
-fn bridge_ok(home: &Path, args: &[&str]) -> String {
-    let bin = env!("CARGO_BIN_EXE_bolt-bridge");
-    let empty_cfg = home.join("empty-gitconfig");
-    let _ = fs::create_dir_all(home);
-    if !empty_cfg.exists() {
-        let _ = fs::write(&empty_cfg, "");
-    }
-    let out = Command::new(bin)
-        .args(args)
-        .env("HOME", home)
-        .env("GIT_CONFIG_GLOBAL", &empty_cfg)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_BOLT_SKIP_HOOK", "1")
-        .output()
-        .expect("run bolt-bridge");
-    assert!(
-        out.status.success(),
-        "bolt-bridge {:?} failed:\nstdout: {}\nstderr: {}",
-        args,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    let _ = git_in(dst_repo, home, &["hash-object", "-w", "-t", kind, "--stdin"], &raw.stdout);
 }
 
 #[test]
@@ -208,23 +103,7 @@ fn bolt_bridge_matches_git_compat_object_format_byte_for_byte() {
     git(&compat_oracle, &home, &["config", "core.repositoryFormatVersion", "1"]);
     git(&compat_oracle, &home, &["config", "extensions.compatObjectFormat", "sha256"]);
 
-    let probe_compat = {
-        let real_git = resolve_real_git().expect("resolve git");
-        let empty_cfg = home.join("empty-gitconfig");
-        let mut child = Command::new(&real_git)
-            .args(["hash-object", "-w", "-t", "blob", "--stdin"])
-            .current_dir(&compat_oracle)
-            .env("HOME", &home)
-            .env("GIT_CONFIG_GLOBAL", &empty_cfg)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(b"probe\n").unwrap();
-        child.wait_with_output().unwrap()
-    };
+    let probe_compat = git_raw_in(&compat_oracle, &home, &["hash-object", "-w", "-t", "blob", "--stdin"], Some(b"probe\n"));
     let compat_err = String::from_utf8_lossy(&probe_compat.stderr);
     let host_has_compat = if probe_compat.status.success() {
         true
@@ -267,7 +146,7 @@ fn bolt_bridge_matches_git_compat_object_format_byte_for_byte() {
     }
     let git_expected_256 = |oid1: &str| git(&compat_oracle, &home, &["rev-parse", "--output-object-format=sha256", oid1]);
 
-    // 3. Migrate via `bolt-bridge init-pair` + `bolt-bridge migrate --all`!
+    // 3. Initialize & sync in ONE command via `bolt-bridge init-pair`!
     let srv1 = td.path().join("srv1.git");
     let srv2 = td.path().join("srv2.git");
     fs::create_dir_all(&srv1).unwrap();
@@ -275,7 +154,6 @@ fn bolt_bridge_matches_git_compat_object_format_byte_for_byte() {
     git(&seed, &home, &["push", "-q", srv1.to_str().unwrap(), "refs/heads/main", "--tags"]);
 
     bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
-    bridge_ok(&home, &["migrate", srv1.to_str().unwrap(), srv2.to_str().unwrap(), "--all"]);
     bridge_ok(&home, &["verify", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
 
     // 4. Assert 100% EXACT BYTE-FOR-BYTE OID EQUALITY between `bolt-bridge` and stock Git `compatObjectFormat=sha256`!
@@ -379,11 +257,9 @@ fn bolt_bridge_matches_git_compat_object_format_byte_for_byte() {
     }
     bridge_ok(&home, &["verify", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
 
-    // 8. Reverse `bolt-bridge migrate` (SHA-256 -> fresh SHA-1 bare repo) must recover EVERY SINGLE ORIGINAL SHA-1 OID BYTE-FOR-BYTE!
+    // 8. Reverse `bolt-bridge sync` (SHA-256 -> fresh SHA-1 bare repo) must recover EVERY SINGLE ORIGINAL SHA-1 OID BYTE-FOR-BYTE!
     let rt_sha1 = td.path().join("rt-sha1.git");
-    fs::create_dir_all(&rt_sha1).unwrap();
-    git(&rt_sha1, &home, &["init", "-q", "--bare", "--object-format=sha1", "-b", "main"]);
-    bridge_ok(&home, &["migrate", srv2.to_str().unwrap(), rt_sha1.to_str().unwrap(), "--all"]);
+    bridge_ok(&home, &["sync", srv2.to_str().unwrap(), rt_sha1.to_str().unwrap(), "--all"]);
     assert_eq!(
         git(&rt_sha1, &home, &["rev-parse", "refs/heads/main"]),
         c_live_merge,
@@ -433,55 +309,21 @@ fn bolt_bridge_matches_git_compat_object_format_byte_for_byte() {
 }
 
 #[test]
-fn migrate_orders_nested_mergetag_targeting_non_parent_commit() {
-    // Regression for B1: commit M has NO parent edge to C, only `mergetag -> type tag T -> type commit C`.
+fn bulk_sync_orders_nested_mergetag_targeting_non_parent_commit() {
+    // Regression: commit M has NO parent edge to C, only `mergetag -> type tag T -> type commit C`.
     // Kahn's scheduler MUST order C before M so T and M translate deterministically!
     let td = TestDir::create("nested-mergetag-kahn");
-    let home = td.path().join("home");
+    let home = td.home();
     let src = td.path().join("src.git");
     let dst = td.path().join("dst.git");
     fs::create_dir_all(&src).unwrap();
-    fs::create_dir_all(&dst).unwrap();
     git(&src, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
-    git(&dst, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha256"]);
 
-    let real_git = resolve_real_git().expect("resolve git");
-    let empty_cfg = home.join("empty-gitconfig");
-    fs::create_dir_all(&home).unwrap();
-    fs::write(&empty_cfg, "").unwrap();
-    let hash_in = |kind: &str, data: &[u8]| -> String {
-        let mut ch = Command::new(&real_git)
-            .args(["hash-object", "-w", "-t", kind, "--stdin"])
-            .current_dir(&src)
-            .env("HOME", &home)
-            .env("GIT_CONFIG_GLOBAL", &empty_cfg)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        ch.stdin.take().unwrap().write_all(data).unwrap();
-        String::from_utf8_lossy(&ch.wait_with_output().unwrap().stdout).trim().to_owned()
-    };
-
+    let hash_in = |kind: &str, data: &[u8]| git_in(&src, &home, &["hash-object", "-w", "-t", kind, "--stdin"], data).trim().to_owned();
     let blob = hash_in("blob", b"x\n");
-    let tree = {
-        let mut ch = Command::new(&real_git)
-            .args(["mktree"])
-            .current_dir(&src)
-            .env("HOME", &home)
-            .env("GIT_CONFIG_GLOBAL", &empty_cfg)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        ch.stdin.take().unwrap().write_all(format!("100644 blob {blob}\tx.txt\n").as_bytes()).unwrap();
-        String::from_utf8_lossy(&ch.wait_with_output().unwrap().stdout).trim().to_owned()
-    };
+    let tree = git_in(&src, &home, &["mktree"], format!("100644 blob {blob}\tx.txt\n").as_bytes()).trim().to_owned();
     let c_target = hash_in("commit", format!("tree {tree}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\ntarget commit\n").as_bytes());
     let t_inner = hash_in("tag", format!("object {c_target}\ntype commit\ntag inner\ntagger A <a@b> 1 +0000\n\ninner\n").as_bytes());
-    // Commit M is an orphan root (0 parents!) whose `mergetag` embeds an outer tag targeting `t_inner` (`type tag -> c_target`).
     let m_raw = format!(
         "tree {tree}\nauthor A <a@b> 2 +0000\ncommitter A <a@b> 2 +0000\nmergetag object {t_inner}\n type tag\n tag outer\n tagger A <a@b> 2 +0000\n \n outer\n\norphan with nested mergetag\n"
     );
@@ -489,7 +331,7 @@ fn migrate_orders_nested_mergetag_targeting_non_parent_commit() {
     git(&src, &home, &["update-ref", "refs/heads/side", &c_target]);
     git(&src, &home, &["update-ref", "refs/heads/main", &c_m]);
 
-    bridge_ok(&home, &["migrate", src.to_str().unwrap(), dst.to_str().unwrap(), "--all"]);
+    bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap(), "--all"]);
     git(&dst, &home, &["fsck", "--full", "--strict"]);
     bridge_ok(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
 }

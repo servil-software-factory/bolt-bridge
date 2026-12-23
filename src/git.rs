@@ -1,9 +1,12 @@
-//! Hardened Git repository handles (`Repo`, `RepoPair`), atomic multi-ref transactions,
-//! bounded-stderr streaming plumbing, and filesystem guards.
+//! Hardened Git repository handles (`Repo`, `RepoPair`), pure-Rust loose object writer,
+//! atomic multi-ref transactions, bounded-stderr streaming plumbing, and filesystem guards.
 
 use crate::error::BridgeError;
+use flate2::{Compression, write::ZlibEncoder};
 use git_bolt::git::{GitOid, ObjectFormat};
 use git_bolt::text::sanitize_for_tty;
+use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -27,7 +30,7 @@ pub struct Repo {
 
 /// Strip Windows verbatim prefix (`\\?\` or `\\?\UNC\`) emitted by `fs::canonicalize`
 /// so Git for Windows accepts both drive and network-share paths in `--git-dir` and hooks.
-pub fn strip_windows_verbatim_prefix(s: &str) -> Cow<'_, str> {
+pub(crate) fn strip_windows_verbatim_prefix(s: &str) -> Cow<'_, str> {
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         Cow::Owned(format!(r"\\{rest}"))
     } else if let Some(rest) = s.strip_prefix(r"\\?\") {
@@ -55,6 +58,48 @@ pub fn canonicalize_git_path(path: &Path) -> Result<PathBuf, BridgeError> {
     Ok(p)
 }
 
+/// Compute the Git object ID (`sha1` or `sha256`) of a raw object payload.
+pub fn hash_git_object(fmt: ObjectFormat, kind: &str, payload: &[u8]) -> GitOid {
+    let hdr = format!("{kind} {}\0", payload.len());
+    match fmt {
+        ObjectFormat::Sha1 => {
+            let mut h = Sha1::new();
+            h.update(hdr.as_bytes());
+            h.update(payload);
+            GitOid::from_bytes(&h.finalize(), fmt).expect("sha1 digest is 20 bytes")
+        }
+        ObjectFormat::Sha256 => {
+            let mut h = Sha256::new();
+            h.update(hdr.as_bytes());
+            h.update(payload);
+            GitOid::from_bytes(&h.finalize(), fmt).expect("sha256 digest is 32 bytes")
+        }
+    }
+}
+
+/// Crash-only pure-Rust Git loose object writer (`objects/xx/yyyy...`).
+/// Skips rewriting when the content-addressed file already exists; otherwise writes
+/// a zlib-compressed Git loose object via fsynced sibling temp + atomic rename.
+pub fn write_loose_object(repo_dir: &Path, fmt: ObjectFormat, kind: &str, payload: &[u8]) -> Result<GitOid, BridgeError> {
+    let oid = hash_git_object(fmt, kind, payload);
+    let hex = oid.to_hex();
+    let objects_dir = repo_dir.join("objects");
+    let fanout_dir = objects_dir.join(&hex[..2]);
+    let obj_path = fanout_dir.join(&hex[2..]);
+    refuse_symlink(&objects_dir)?;
+    refuse_symlink(&fanout_dir)?;
+    refuse_symlink(&obj_path)?;
+    if obj_path.exists() {
+        return Ok(oid);
+    }
+    let hdr = format!("{kind} {}\0", payload.len());
+    let mut enc = ZlibEncoder::new(Vec::with_capacity(hdr.len() + (payload.len() / 2).max(64)), Compression::fast());
+    enc.write_all(hdr.as_bytes()).and_then(|()| enc.write_all(payload)).map_err(|e| BridgeError::general(format!("zlib compress {kind}: {e}")))?;
+    let compressed = enc.finish().map_err(|e| BridgeError::general(format!("zlib finish {kind}: {e}")))?;
+    atomic_write_with_mode(&obj_path, &compressed, false, true)?;
+    Ok(oid)
+}
+
 impl Repo {
     pub fn open(real_git: &Path, path: &Path) -> Result<Self, BridgeError> {
         let dir = canonicalize_git_path(path)?;
@@ -67,12 +112,25 @@ impl Repo {
         Ok(Self { real_git: real_git.to_path_buf(), dir, fmt, quarantined: false })
     }
 
-    pub fn with_quarantine(&self) -> Self {
-        Self { quarantined: true, ..self.clone() }
+    pub fn init_bare(real_git: &Path, path: &Path, fmt: ObjectFormat, default_branch: &str) -> Result<Self, BridgeError> {
+        fs::create_dir_all(path).map_err(|e| BridgeError::general(format!("create {}: {e}", path.display())))?;
+        let out = build_git_cmd(real_git, None, false)
+            .args(["init", "--bare", "-q", "-b", default_branch, &format!("--object-format={}", fmt.as_str())])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| BridgeError::general(format!("spawn git init: {e}")))?;
+        if !out.status.success() {
+            let err = sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim());
+            return Err(BridgeError::general(format!("git init --bare --object-format={} failed for {}: {err}", fmt.as_str(), path.display())));
+        }
+        Self::open(real_git, path)
     }
 
-    pub fn git(&self) -> &Path {
-        &self.real_git
+    pub fn with_quarantine(&self) -> Self {
+        Self { quarantined: true, ..self.clone() }
     }
 
     pub fn dir(&self) -> &Path {
@@ -84,7 +142,7 @@ impl Repo {
     }
 
     pub fn cmd(&self) -> Command {
-        build_git_cmd(&self.real_git, &self.dir, self.quarantined)
+        build_git_cmd(&self.real_git, Some(&self.dir), self.quarantined)
     }
 
     pub fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, BridgeError> {
@@ -95,8 +153,35 @@ impl Repo {
         BatchReader::spawn(self)
     }
 
-    pub fn mktree(&self) -> Result<BatchMktree, BridgeError> {
-        BatchMktree::spawn(self)
+    pub fn write_loose(&self, kind: &str, payload: &[u8]) -> Result<GitOid, BridgeError> {
+        write_loose_object(&self.dir, self.fmt, kind, payload)
+    }
+
+    /// Return the short branch name pointed to by `HEAD` (e.g. `main` or `master`), if symbolic.
+    pub fn head_branch(&self) -> Option<String> {
+        let out = self.run(&["symbolic-ref", "--short", "HEAD"], None).ok()?;
+        let s = String::from_utf8_lossy(&out).trim().to_owned();
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// True if `ancestor` is an ancestor of `descendant` (or equal) in this repository.
+    pub fn is_ancestor(&self, ancestor: GitOid, descendant: GitOid) -> Result<bool, BridgeError> {
+        if ancestor.format() != self.fmt || descendant.format() != self.fmt {
+            return Err(BridgeError::general("object format mismatch in merge-base --is-ancestor"));
+        }
+        let status = self
+            .cmd()
+            .args(["merge-base", "--is-ancestor", &ancestor.to_hex(), &descendant.to_hex()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| BridgeError::general(format!("spawn git merge-base --is-ancestor: {e}")))?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            code => Err(BridgeError::general(format!("git merge-base --is-ancestor exited with {code:?}"))),
+        }
     }
 
     pub fn validate_refname(&self, refname: &str) -> Result<(), BridgeError> {
@@ -118,21 +203,11 @@ impl Repo {
     }
 
     pub fn resolve_direct_ref(&self, refname: &str) -> Result<Option<GitOid>, BridgeError> {
-        let out = self.run(&["for-each-ref", "--format=%(symref)\t%(objectname)\t%(refname)", "--", refname], None)?;
-        for line in String::from_utf8_lossy(&out).lines() {
-            let mut parts = line.splitn(3, '\t');
-            let sym = parts.next().unwrap_or("");
-            let oid_s = parts.next().unwrap_or("");
-            let name = parts.next().unwrap_or("");
-            if sym.is_empty() && name == refname && !oid_s.is_empty() {
-                return Ok(Some(GitOid::from_hex(oid_s.trim(), self.fmt).map_err(BridgeError::general)?));
-            }
-        }
-        Ok(None)
+        Ok(self.list_refs(&[refname])?.remove(refname))
     }
 
     pub fn list_refs(&self, prefixes: &[&str]) -> Result<BTreeMap<String, GitOid>, BridgeError> {
-        let mut args = vec!["for-each-ref", "--format=%(symref)\t%(objectname)\t%(refname)"];
+        let mut args = vec!["for-each-ref", "--format=%(symref)\t%(objectname)\t%(refname)", "--"];
         args.extend_from_slice(prefixes);
         let out = self.run(&args, None)?;
         let mut refs = BTreeMap::new();
@@ -159,6 +234,9 @@ impl Repo {
         for op in ops {
             match op {
                 RefTxOp::Update { refname, expected_old, new_oid } => {
+                    if new_oid.format() != self.fmt || expected_old.is_some_and(|o| o.format() != self.fmt) {
+                        return Err(BridgeError::general(format!("object format mismatch updating ref {:?}", sanitize_for_tty(refname))));
+                    }
                     let old_hex = expected_old.map_or_else(|| zero.clone(), |o| o.to_hex());
                     script.extend_from_slice(b"update ");
                     script.extend_from_slice(refname.as_bytes());
@@ -169,6 +247,9 @@ impl Repo {
                     script.push(0);
                 }
                 RefTxOp::Delete { refname, expected_old } => {
+                    if expected_old.format() != self.fmt {
+                        return Err(BridgeError::general(format!("object format mismatch deleting ref {:?}", sanitize_for_tty(refname))));
+                    }
                     script.extend_from_slice(b"delete ");
                     script.extend_from_slice(refname.as_bytes());
                     script.push(0);
@@ -182,7 +263,7 @@ impl Repo {
             |(msg, stderr)| {
                 if (stderr.contains("is at ") && stderr.contains("but expected"))
                     || stderr.contains("reference already exists")
-                    || stderr.contains("cannot lock ref")
+                    || (stderr.contains("cannot lock ref") && stderr.contains("File exists"))
                 {
                     BridgeError::conflict(format!("atomic peer ref transaction conflicted: {stderr}"))
                 } else {
@@ -197,8 +278,8 @@ impl Repo {
 /// Verified directed pair of opposite-format repositories (`src.fmt() != dst.fmt()`).
 #[derive(Clone, Debug)]
 pub struct RepoPair {
-    pub src: Repo,
-    pub dst: Repo,
+    src: Repo,
+    dst: Repo,
 }
 
 impl RepoPair {
@@ -216,6 +297,18 @@ impl RepoPair {
         Ok(Self { src, dst })
     }
 
+    pub fn with_quarantined_src(&self) -> Self {
+        Self { src: self.src.with_quarantine(), dst: self.dst.clone() }
+    }
+
+    pub fn src(&self) -> &Repo {
+        &self.src
+    }
+
+    pub fn dst(&self) -> &Repo {
+        &self.dst
+    }
+
     pub fn sha1(&self) -> &Repo {
         if self.src.fmt() == ObjectFormat::Sha1 { &self.src } else { &self.dst }
     }
@@ -224,40 +317,31 @@ impl RepoPair {
         if self.src.fmt() == ObjectFormat::Sha256 { &self.src } else { &self.dst }
     }
 
-    /// Deterministic default lockfile path (`<sha1_repo>/bolt-bridge.lock`).
+    /// Deterministic pair lockfile path (`<sha1_repo>/bolt-bridge.lock`).
     pub fn default_lock_path(&self) -> PathBuf {
         self.sha1().dir().join("bolt-bridge.lock")
     }
 }
 
-fn build_git_cmd(real_git: &Path, repo: &Path, keep_quarantine: bool) -> Command {
+const QUARANTINE_VARS: &[&str] = &["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH"];
+
+fn build_git_cmd(real_git: &Path, repo: Option<&Path>, keep_quarantine: bool) -> Command {
     let mut cmd = Command::new(real_git);
-    for k in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_CONFIG",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_PREFIX",
-        "GIT_IMPLICIT_WORK_TREE",
-        "GIT_NAMESPACE",
-    ] {
-        cmd.env_remove(k);
-    }
-    if !keep_quarantine {
-        for k in ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH"] {
-            cmd.env_remove(k);
+    for (k, _) in std::env::vars_os() {
+        let Some(ks) = k.to_str() else { continue };
+        let upper = ks.to_ascii_uppercase();
+        if !upper.starts_with("GIT_") {
+            continue;
         }
+        if keep_quarantine && QUARANTINE_VARS.contains(&upper.as_str()) {
+            continue;
+        }
+        cmd.env_remove(&k);
     }
-    cmd.arg("--no-replace-objects")
-        .arg("--git-dir")
-        .arg(repo)
-        .env("LC_ALL", "C")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_GLOBAL", NULL_GIT_CONFIG)
-        .env("GIT_CONFIG_NOSYSTEM", "1");
+    if let Some(dir) = repo {
+        cmd.arg("--no-replace-objects").arg("--git-dir").arg(dir);
+    }
+    cmd.env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0").env("GIT_CONFIG_GLOBAL", NULL_GIT_CONFIG).env("GIT_CONFIG_NOSYSTEM", "1");
     cmd
 }
 
@@ -275,7 +359,7 @@ fn run_git_raw(real_git: &Path, repo: &Path, args: &[&str], input: Option<&[u8]>
 }
 
 fn run_git_raw_with_stderr(real_git: &Path, repo: &Path, args: &[&str], input: Option<&[u8]>, keep_quarantine: bool) -> Result<Vec<u8>, (String, String)> {
-    let mut cmd = build_git_cmd(real_git, repo, keep_quarantine);
+    let mut cmd = build_git_cmd(real_git, Some(repo), keep_quarantine);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
         cmd.stdin(Stdio::piped());
@@ -325,16 +409,16 @@ pub fn refuse_symlink(path: &Path) -> Result<(), BridgeError> {
 }
 
 pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), BridgeError> {
-    atomic_write_with_mode(dest, bytes, false)
+    atomic_write_with_mode(dest, bytes, false, false)
 }
 
 /// Atomically write an executable script with `0o755` set on the temp file BEFORE rename
 /// (eliminating any non-executable window when replacing hooks on a live repository).
 pub fn atomic_write_executable(dest: &Path, bytes: &[u8]) -> Result<(), BridgeError> {
-    atomic_write_with_mode(dest, bytes, true)
+    atomic_write_with_mode(dest, bytes, true, false)
 }
 
-fn atomic_write_with_mode(dest: &Path, bytes: &[u8], executable: bool) -> Result<(), BridgeError> {
+fn atomic_write_with_mode(dest: &Path, bytes: &[u8], executable: bool, content_addressed: bool) -> Result<(), BridgeError> {
     refuse_symlink(dest)?;
     let parent = dest.parent().ok_or_else(|| BridgeError::general(format!("missing parent dir for {}", dest.display())))?;
     refuse_symlink(parent)?;
@@ -360,6 +444,9 @@ fn atomic_write_with_mode(dest: &Path, bytes: &[u8], executable: bool) -> Result
     drop(f);
     if let Err(e) = fs::rename(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
+        if content_addressed && dest.exists() {
+            return Ok(());
+        }
         return Err(BridgeError::general(format!("rename {} -> {}: {e}", tmp.display(), dest.display())));
     }
     Ok(())
@@ -375,43 +462,6 @@ pub fn acquire_lock(path: &Path) -> Result<File, BridgeError> {
         OpenOptions::new().create(true).read(true).write(true).open(path).map_err(|e| BridgeError::general(format!("open lock {}: {e}", path.display())))?;
     f.lock().map_err(|e| BridgeError::general(format!("lock {}: {e}", path.display())))?;
     Ok(f)
-}
-
-pub struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    pub fn create(label: &str) -> Result<Self, BridgeError> {
-        let base = std::env::temp_dir();
-        for _ in 0..64 {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = base.join(format!("{label}-{}-{seq}", std::process::id()));
-            match fs::create_dir(&p) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
-                    }
-                    return Ok(Self { path: p });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(BridgeError::general(format!("create temp dir {}: {e}", p.display()))),
-            }
-        }
-        Err(BridgeError::general("could not allocate unique temp directory"))
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 pub struct BatchReader {
@@ -525,82 +575,14 @@ impl Drop for BatchReader {
     }
 }
 
-pub struct BatchMktree {
-    child: Child,
-    stdin: Option<BufWriter<ChildStdin>>,
-    stdout: Option<BufReader<ChildStdout>>,
-    fmt: ObjectFormat,
-    err_thread: Option<std::thread::JoinHandle<String>>,
-}
-
-impl BatchMktree {
-    pub fn spawn(repo: &Repo) -> Result<Self, BridgeError> {
-        let mut child = repo
-            .cmd()
-            .args(["mktree", "--batch", "-z"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| BridgeError::general(format!("spawn mktree --batch -z: {e}")))?;
-        let stdin = Some(BufWriter::new(child.stdin.take().ok_or_else(|| BridgeError::general("missing mktree stdin"))?));
-        let stdout = Some(BufReader::new(child.stdout.take().ok_or_else(|| BridgeError::general("missing mktree stdout"))?));
-        let stderr = child.stderr.take();
-        let err_thread = Some(std::thread::spawn(move || drain_bounded_stderr(stderr)));
-        Ok(Self { child, stdin, stdout, fmt: repo.fmt(), err_thread })
-    }
-
-    pub fn write_tree(&mut self, entries: &[(u32, &[u8], GitOid)]) -> Result<GitOid, BridgeError> {
-        let stdin = self.stdin.as_mut().ok_or_else(|| BridgeError::general("mktree stdin closed"))?;
-        for &(mode, name, oid) in entries {
-            let obj_type = match mode & 0o170000 {
-                0o040000 => "tree",
-                0o160000 => "commit",
-                _ => "blob",
-            };
-            write!(stdin, "{mode:06o} {obj_type} {}\t", oid.to_hex()).map_err(|e| BridgeError::general(e.to_string()))?;
-            stdin.write_all(name).map_err(|e| BridgeError::general(e.to_string()))?;
-            stdin.write_all(&[0u8]).map_err(|e| BridgeError::general(e.to_string()))?;
-        }
-        stdin.write_all(&[0u8]).and_then(|()| stdin.flush()).map_err(|e| BridgeError::general(e.to_string()))?;
-        let mut line = String::new();
-        let n = self
-            .stdout
-            .as_mut()
-            .ok_or_else(|| BridgeError::general("mktree stdout closed"))?
-            .read_line(&mut line)
-            .map_err(|e| BridgeError::general(e.to_string()))?;
-        if n == 0 {
-            drop(self.stdin.take());
-            drop(self.stdout.take());
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let err = self.err_thread.take().and_then(|h| h.join().ok()).unwrap_or_default();
-            return Err(BridgeError::general(format!("unexpected EOF from git mktree --batch -z: {err}")));
-        }
-        GitOid::from_hex(line.trim(), self.fmt).map_err(BridgeError::general)
-    }
-}
-
-impl Drop for BatchMktree {
-    fn drop(&mut self) {
-        if let Some(mut stdin) = self.stdin.take() {
-            let _ = stdin.flush();
-        }
-        drop(self.stdout.take());
-        let _ = self.child.wait();
-        if let Some(h) = self.err_thread.take() {
-            let _ = h.join();
-        }
-    }
-}
-
 pub fn current_git_dir(real_git: &Path) -> Result<PathBuf, BridgeError> {
-    if let Some(d) = std::env::var_os("GIT_DIR") {
+    if let Some(d) = std::env::var_os("GIT_DIR")
+        && !d.is_empty()
+    {
         let p = PathBuf::from(d);
         return Ok(canonicalize_git_path(&p).unwrap_or(p));
     }
-    let out = Command::new(real_git)
+    let out = build_git_cmd(real_git, None, false)
         .args(["rev-parse", "--git-dir"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -612,4 +594,17 @@ pub fn current_git_dir(real_git: &Path) -> Result<PathBuf, BridgeError> {
     }
     let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
     Ok(canonicalize_git_path(&p).unwrap_or(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_verbatim_prefixes_normalize_cleanly() {
+        assert_eq!(strip_windows_verbatim_prefix(r"\\?\C:\repos\a.git").as_ref(), r"C:\repos\a.git");
+        assert_eq!(strip_windows_verbatim_prefix(r"\\?\UNC\server\share\a.git").as_ref(), r"\\server\share\a.git");
+        assert_eq!(strip_windows_verbatim_prefix(r"\\server\share\a.git").as_ref(), r"\\server\share\a.git");
+        assert_eq!(strip_windows_verbatim_prefix("/srv/git/a.git").as_ref(), "/srv/git/a.git");
+    }
 }

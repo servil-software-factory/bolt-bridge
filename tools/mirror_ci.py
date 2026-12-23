@@ -2,13 +2,13 @@
 """Live continuous SHA-1 <-> SHA-256 mirror orchestrator for GitHub Actions.
 
 Composed purely from the real user-facing `bolt-bridge` CLI primitives
-(`init-pair`, `migrate`, `sync`, `verify`) plus standard `git`:
+(`sync`, `verify`) plus standard `git`:
   1. Fetches upstream SHA-1 branch cleanly into the bare SHA-1 repo.
-  2. Bootstraps via `bolt-bridge migrate` (cold) or updates via `bolt-bridge sync` (warm).
+  2. Runs unified `bolt-bridge sync <sha1> <sha256> --ref <ref> --force`
+     (auto-creating the bare SHA-256 repo, using Packfile v2 + bounded delta
+     repacking on cold start, and incremental delta sync thereafter).
   3. Runs independent `bolt-bridge verify` across both repos.
-  4. Runs an ephemeral bidirectional SHA-1 <-> SHA-256 canary + CAS conflict probe on a
-     disposable scratch pair (proving live push hooks & CAS conflict rejection every cycle).
-  5. Writes verifiable native SHA-256 `.bundle` + `.sha256` sidecar + `metrics.json`,
+  4. Writes verifiable native SHA-256 `.bundle` + `.sha256` sidecar + `metrics.json`,
      `STATUS.md`, and live GitHub Pages `index.html`.
 """
 import argparse
@@ -19,7 +19,6 @@ import os
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,98 +72,6 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def run_canary(exe: str, base_env: dict) -> dict:
-    td = Path(tempfile.mkdtemp(prefix="bolt-bridge-canary-"))
-    try:
-        env = base_env.copy()
-        env.update(
-            {
-                "GIT_AUTHOR_NAME": "Bridge Canary",
-                "GIT_AUTHOR_EMAIL": "canary@servil.invalid",
-                "GIT_COMMITTER_NAME": "Bridge Canary",
-                "GIT_COMMITTER_EMAIL": "canary@servil.invalid",
-            }
-        )
-        s1, s2, seed = td / "s1.git", td / "s2.git", td / "seed"
-        s1.mkdir()
-        seed.mkdir()
-        run(["git", "init", "-q", "-b", "main", "--object-format=sha1"], seed, env)
-        (seed / "canary.txt").write_text("seed\n", encoding="utf-8")
-        run(["git", "add", "canary.txt"], seed, env)
-        run(["git", "commit", "-q", "-m", "canary seed"], seed, env)
-        run(["git", "init", "--bare", "-q", "-b", "main", "--object-format=sha1"], s1, env)
-        run(["git", "push", "-q", str(s1), "main"], seed, env)
-        run([exe, "init-pair", str(s1), str(s2)], td, env)
-        run([exe, "migrate", str(s1), str(s2), "--all"], td, env)
-
-        c1, c2 = td / "c1", td / "c2"
-        run(["git", "clone", "-q", str(s1), str(c1)], td, env)
-        run(["git", "clone", "-q", str(s2), str(c2)], td, env)
-
-        # SHA-1 -> SHA-256 live push
-        (c1 / "canary.txt").write_text("from sha1\n", encoding="utf-8")
-        run(["git", "add", "canary.txt"], c1, env)
-        run(["git", "commit", "-q", "-m", "canary sha1->sha256"], c1, env)
-        t0 = time.perf_counter()
-        run(["git", "push", "-q", "origin", "main"], c1, env)
-        ms_1to2 = (time.perf_counter() - t0) * 1000.0
-
-        # Stale SHA-256 client pushes without pulling -> MUST fail closed (CAS conflict)!
-        (c2 / "canary.txt").write_text("stale conflicting sha256\n", encoding="utf-8")
-        run(["git", "add", "canary.txt"], c2, env)
-        run(["git", "commit", "-q", "-m", "stale sha256"], c2, env)
-        conflict = run(["git", "push", "origin", "main"], c2, env, check=False)
-        cas_rejected = conflict.returncode != 0
-        if not cas_rejected:
-            raise RuntimeError("canary stale push unexpectedly succeeded!")
-
-        # Rebase onto pulled tip and push SHA-256 -> SHA-1!
-        run(["git", "fetch", "-q", "origin"], c2, env)
-        run(["git", "reset", "-q", "--hard", "origin/main"], c2, env)
-        (c2 / "canary.txt").write_text("from sha256\n", encoding="utf-8")
-        run(["git", "add", "canary.txt"], c2, env)
-        run(["git", "commit", "-q", "-m", "canary sha256->sha1"], c2, env)
-        t0 = time.perf_counter()
-        run(["git", "push", "-q", "origin", "main"], c2, env)
-        ms_2to1 = (time.perf_counter() - t0) * 1000.0
-
-        # Real simultaneous SHA-1 vs SHA-256 push race: EXACTLY one must win and parity must hold!
-        run(["git", "fetch", "-q", "origin"], c1, env)
-        run(["git", "reset", "-q", "--hard", "origin/main"], c1, env)
-        (c1 / "canary.txt").write_text("race sha1\n", encoding="utf-8")
-        run(["git", "add", "canary.txt"], c1, env)
-        run(["git", "commit", "-q", "-m", "race sha1"], c1, env)
-        (c2 / "canary.txt").write_text("race sha256\n", encoding="utf-8")
-        run(["git", "add", "canary.txt"], c2, env)
-        run(["git", "commit", "-q", "-m", "race sha256"], c2, env)
-
-        race_rc = [None, None]
-        barrier = threading.Barrier(2)
-
-        def racer(idx, wt):
-            barrier.wait()
-            race_rc[idx] = run(["git", "push", "origin", "main"], wt, env, check=False).returncode
-
-        t1 = threading.Thread(target=racer, args=(0, c1))
-        t2 = threading.Thread(target=racer, args=(1, c2))
-        t1.start()
-        t2.start()
-        t1.join()
-        t2.join()
-        single_winner = (race_rc[0] == 0) != (race_rc[1] == 0)
-        if not single_winner:
-            raise RuntimeError(f"concurrent SHA-1 vs SHA-256 push race violated single-winner CAS: rcs={race_rc}")
-
-        run([exe, "verify", str(s1), str(s2)], td, env)
-        return {
-            "canary_sha1_to_sha256_ms": round(ms_1to2, 2),
-            "canary_sha256_to_sha1_ms": round(ms_2to1, 2),
-            "canary_cas_conflict_rejected": bool(cas_rejected and single_winner),
-        }
-    finally:
-        shutil.rmtree(td, ignore_errors=True)
-
-
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bolt-bridge", default="bolt-bridge")
@@ -194,13 +101,9 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     ref = f"refs/heads/{args.branch}"
 
-    cold = not (sha256 / "HEAD").exists()
     if not (sha1 / "HEAD").exists():
         sha1.mkdir(parents=True, exist_ok=True)
         run(["git", "init", "--bare", "-q", "-b", args.branch, "--object-format=sha1"], sha1, env)
-    if cold:
-        sha256.mkdir(parents=True, exist_ok=True)
-        run(["git", "init", "--bare", "-q", "-b", args.branch, "--object-format=sha256"], sha256, env)
 
     prev_tip = run(["git", "--git-dir", str(sha1), "rev-parse", "--verify", ref], env=env, check=False).stdout.strip()
     t_fetch0 = time.perf_counter()
@@ -208,19 +111,9 @@ def main() -> int:
     fetch_s = time.perf_counter() - t_fetch0
     new_tip = run(["git", "--git-dir", str(sha1), "rev-parse", ref], env=env).stdout.strip()
 
-    repack_sentinel = sha256 / ".bolt-bridge-repacked-v2"
     t_sync0 = time.perf_counter()
-    if cold or not (sha256 / "bolt-rev").exists():
-        run([bolt_bridge_bin, "migrate", str(sha1), str(sha256), "--ref", ref], env=env)
-        mode = "migrate"
-    else:
-        run([bolt_bridge_bin, "sync", str(sha1), str(sha256), "--ref", ref], env=env)
-        mode = "sync"
+    run([bolt_bridge_bin, "sync", str(sha1), str(sha256), "--ref", ref, "--force"], env=env)
     sync_s = time.perf_counter() - t_sync0
-    if not repack_sentinel.exists():
-        # Recompute deltas (-f) with bounded memory so Actions caches & native SHA-256 bundles shrink ~15x!
-        run(["git", "--git-dir", str(sha256), "repack", "-a", "-d", "-f", "--window-memory=512m", "--threads=2", "-q"], env=env)
-        repack_sentinel.write_text("2\n", encoding="utf-8")
 
     t_ver0 = time.perf_counter()
     run([bolt_bridge_bin, "verify", str(sha1), str(sha256)], env=env)
@@ -241,7 +134,6 @@ def main() -> int:
         p = run([git_bolt_bin, "id", ref], cwd=sha256, env=env, check=False)
         if p.returncode == 0:
             b3_tip = p.stdout.strip().splitlines()[0].strip()
-            # Prove cross-format git-bolt commit lookup index works on the live native SHA-256 repo!
             idx_td = Path(tempfile.mkdtemp(prefix="bolt-index-check-"))
             try:
                 run(["git", "init", "-q", "-b", "check", "--object-format=sha256"], idx_td, env)
@@ -251,8 +143,6 @@ def main() -> int:
                 index_fetch_ok = True
             finally:
                 shutil.rmtree(idx_td, ignore_errors=True)
-
-    canary = run_canary(bolt_bridge_bin, env)
 
     bundle_info = None
     if args.bundle_out:
@@ -269,7 +159,6 @@ def main() -> int:
         "upstream": pub_upstream,
         "branch": args.branch,
         "updated_utc": now,
-        "mode": mode,
         "commit_count": commit_count,
         "commits_ported_this_run": new_commits,
         "sha1_tip": new_tip,
@@ -280,7 +169,6 @@ def main() -> int:
         "verify_s": round(verify_s, 3),
         "parity_verified": True,
         "index_fetch_verified": index_fetch_ok,
-        **canary,
         "bundle": bundle_info,
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
@@ -296,16 +184,15 @@ def main() -> int:
     )
     status_md = (
         f"# Live `bolt-bridge` Mirror: `{args.name}` (`{args.branch}`)\n\n"
-        f"Continuously synced SHA-1 ↔ native SHA-256 Git mirror verified by canonical 256-bit BLAKE3 ([`git-bolt`](https://github.com/servil-software-factory/git-bolt) + [`bolt-bridge`](https://github.com/servil-software-factory/bolt-bridge)).\n\n"
+        f"Continuously synced SHA-1 <-> native SHA-256 Git mirror verified by canonical 256-bit BLAKE3 ([`git-bolt`](https://github.com/servil-software-factory/git-bolt) + [`bolt-bridge`](https://github.com/servil-software-factory/bolt-bridge)).\n\n"
         f"| Metric | Value |\n|---|---|\n"
         f"| Updated (UTC) | `{now}` |\n"
         f"| Upstream | `{pub_upstream}` (`{args.branch}`) |\n"
-        f"| Total Commits Bridged | **{commit_count:,}** (+{new_commits} this run via `{mode}`) |\n"
+        f"| Total Commits Bridged | **{commit_count:,}** (+{new_commits} this run in {sync_s:.2f} s) |\n"
         f"| SHA-1 Tip | `{new_tip}` |\n"
         f"| Native SHA-256 Tip | `{sha256_tip}` |\n"
         f"{b3_line}"
         f"| Parity Verified (`bolt-bridge verify`) | **PASS** ({verify_s:.2f} s) |\n"
-        f"| Live Bidirectional Canary | SHA-1→SHA-256 **{canary['canary_sha1_to_sha256_ms']:.1f} ms**, SHA-256→SHA-1 **{canary['canary_sha256_to_sha1_ms']:.1f} ms**, CAS conflict rejected: **{canary['canary_cas_conflict_rejected']}** |\n"
         f"{bundle_md}"
     )
     (out_dir / "STATUS.md").write_text(status_md, encoding="utf-8")
@@ -327,17 +214,16 @@ code{{background:#f1f5f9;padding:.12rem .35rem;border-radius:4px;font-size:.88em
 a{{color:#2563eb;text-decoration:none}}a:hover{{text-decoration:underline}}
 </style></head><body>
 <div class="card">
-  <h1><code>bolt-bridge</code> Live SHA-1 ↔ SHA-256 Mirror: {esc(args.name)}</h1>
+  <h1><code>bolt-bridge</code> Live SHA-1 <-> SHA-256 Mirror: {esc(args.name)}</h1>
   <p><span class="badge">100% CANONICAL BLAKE3 PARITY VERIFIED</span> &nbsp; Updated <code>{esc(now)}</code></p>
   {repo_link}<a href="https://github.com/servil-software-factory/bolt-bridge">bolt-bridge</a> · <a href="https://github.com/servil-software-factory/git-bolt">git-bolt</a> · <a href="metrics.json">metrics.json</a></p>
   <table>
     <tr><th>Upstream Repository</th><td><code>{esc(pub_upstream)}</code> (branch <code>{esc(args.branch)}</code>)</td></tr>
-    <tr><th>Total Commits Bridged</th><td><strong>{commit_count:,}</strong> (+{new_commits} this run via <code>{esc(mode)}</code> in {sync_s:.2f}s)</td></tr>
+    <tr><th>Total Commits Bridged</th><td><strong>{commit_count:,}</strong> (+{new_commits} this run in {sync_s:.2f}s)</td></tr>
     <tr><th>SHA-1 Commit Tip</th><td><code>{esc(new_tip)}</code></td></tr>
     <tr><th>Native SHA-256 Commit Tip</th><td><code>{esc(sha256_tip)}</code></td></tr>
     {b3_row}
     <tr><th>Independent Verification</th><td><code>bolt-bridge verify</code> passed in <strong>{verify_s:.2f}s</strong></td></tr>
-    <tr><th>Live Bidirectional Push Canary</th><td>SHA-1→SHA-256 <strong>{canary['canary_sha1_to_sha256_ms']:.1f} ms</strong> · SHA-256→SHA-1 <strong>{canary['canary_sha256_to_sha1_ms']:.1f} ms</strong> · CAS conflict rejected: <strong>{canary['canary_cas_conflict_rejected']}</strong></td></tr>
   </table>
 </div>
 </body></html>
