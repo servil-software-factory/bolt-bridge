@@ -2,7 +2,7 @@
 
 ![bolt-bridge bare-metal benchmarks](docs/benchmarks.svg)
 
-All measurements in Section 1 were collected on **2026-12-23 UTC** on a quiet, dedicated bare-metal timing host (**AMD Ryzen 7 9700X**, 8 physical cores / 16 threads, Linux 7.0.0-43-generic, Git **2.98.0**, under exclusive `bench-turn` lock) running **`bolt-bridge 0.3.0`** (`--release`, commit `60b1c0cacd5b22508598f96ca10db0cae12e613f`, `b3:wg9ahjbc37sdgvndbs0ha6a6ejbsq1mrm49xxp6mc209n8cajd0h`, depending on published **`git-bolt 6.1.0`**).
+All measurements in Section 1 were collected on **2026-12-23 UTC** on a quiet, dedicated bare-metal timing host (**AMD Ryzen 7 9700X**, 8 physical cores / 16 threads, Linux 7.0.0-43-generic, Git **2.98.0**, under exclusive `bench-turn` lock) running **`bolt-bridge 0.3.0`** (`--release`, commit `0dcbce7e7ca24d2c2defd2387d3df7ef23052106`, `b3:0jtaysqx1bh2q4te4f3wtf58x6ysahvyajcfmnx8wz2wbbdfdhah`, depending on published **`git-bolt 6.1.0`**).
 
 ## 1. Real High-Traffic Open-Source Repositories (Ryzen 7 9700X, Git 2.98.0)
 

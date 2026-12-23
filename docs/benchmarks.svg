@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   Provenance (self-contained, verifiable):
-  - Tool: bolt-bridge 0.3.0 (https://github.com/servil-software-factory/bolt-bridge), commit 60b1c0cacd5b22508598f96ca10db0cae12e613f (b3:wg9ahjbc37sdgvndbs0ha6a6ejbsq1mrm49xxp6mc209n8cajd0h), depending on crates.io git-bolt 6.1.0
+  - Tool: bolt-bridge 0.3.0 (https://github.com/servil-software-factory/bolt-bridge), commit 0dcbce7e7ca24d2c2defd2387d3df7ef23052106 (b3:0jtaysqx1bh2q4te4f3wtf58x6ysahvyajcfmnx8wz2wbbdfdhah), depending on crates.io git-bolt 6.1.0
   - Host: bench-9700x (x86-9700x) — AMD Ryzen 7 9700X (8C/16T), Linux 7.0.0-43-generic, Git 2.98.0, exclusive bench-turn lock
   - Date: 2026-12-23T10:18:27Z
   - Real high-traffic upstream subjects & measured medians (5 alternating rounds each direction after 1 warm-up):
@@ -109,7 +109,7 @@
   <text x="828" y="560" class="sec-sub">#![forbid(unsafe_code)] · git-bolt 6.1 index v3</text>
 
   <!-- Self-contained visible provenance footer -->
-  <text x="40" y="616" class="foot">Provenance: bolt-bridge 0.3.0 (60b1c0c / b3:wg9ahj…) + git-bolt 6.1.0 · Measured 2026-12-23 UTC on AMD Ryzen 7 9700X (8C/16T), Linux, Git 2.98.0</text>
+  <text x="40" y="616" class="foot">Provenance: bolt-bridge 0.3.0 (0dcbce7 / b3:0jtays…) + git-bolt 6.1.0 · Measured 2026-12-23 UTC on AMD Ryzen 7 9700X (8C/16T), Linux, Git 2.98.0</text>
   <text x="40" y="634" class="foot">Subjects: curl/curl @ 650a3771, neovim/neovim @ 177799fc, python/cpython @ f6117ef9 (exclusive bench-turn timing lock)</text>
   <text x="40" y="652" class="foot">Source &amp; methodology: https://github.com/servil-software-factory/bolt-bridge (see BENCHMARKS.md)</text>
 </svg>
