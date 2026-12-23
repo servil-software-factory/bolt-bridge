@@ -2,19 +2,18 @@
 //! Git's `hash-function-transition.txt` / `extensions.compatObjectFormat`:
 //! raw trees (preserving historical octal modes), commits (`gpgsig`/`gpgsig-sha256`
 //! preserved verbatim, `mergetag` embedded tags converted identically to standalone
-//! tags, `encoding` preserved, `bolt-links blake3-v3` translated), annotated tags
+//! tags, `encoding` preserved, stamps of git-bolt 6 and 3 to 5 translated), annotated tags
 //! (foreign trailing signatures relocated into `gpgsig`/`gpgsig-sha256` and restored
 //! on round-trip, nested up to `MAX_TAG_DEPTH`), strict fail-closed submodule rejection,
-//! and non-tautological canonical 256-bit BLAKE3 H3 verification (`VerifiedCommit`).
+//! and verification that both forms of a commit have one BLAKE3 digest (`VerifiedCommit`).
 
 use crate::error::BridgeError;
 use crate::git::BatchReader;
-use crate::store::{ShardCache, h3_from_bytes};
-use git_bolt::canonical::{
-    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GIT_TAG_SIG_MARKERS, H3Digest, build_canonical_commit_v3, canonicalize_mode,
-    encode_canonical_tree_oid, sanitize_for_tty,
-};
+use crate::store::ShardCache;
+use git_bolt::canonical::{GIT_TAG_SIG_MARKERS, Target, canonical_commit, canonical_tree, canonicalize_mode, hash_commit, hash_directory, hash_file};
+use git_bolt::digest::{B3Digest, Digest, Format};
 use git_bolt::git::{GitOid, ObjectFormat};
+use git_bolt::text::sanitize_for_tty;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -22,47 +21,32 @@ pub const MAX_TAG_DEPTH: usize = 16;
 pub const MAX_TREE_DEPTH: usize = 4096;
 
 /// Unforgeable witness that `src` and `dst` commits have been verified to produce the exact
-/// same canonical 256-bit BLAKE3 H3 tree and commit digest across formats.
+/// same BLAKE3 digests of its files and of itself (`SPEC.md` of git-bolt 6) across formats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifiedCommit {
     src: GitOid,
     dst: GitOid,
-    h3: H3Digest,
+    digest: Digest,
 }
 
 impl VerifiedCommit {
-    #[allow(clippy::too_many_arguments)]
     pub fn verify(
-        ctx: &ContextKeys,
         src: GitOid,
         dst: GitOid,
         src_tree_b3: B3Digest,
         dst_tree_b3: B3Digest,
-        parent_h3s: &[H3Digest],
+        parents: &[B3Digest],
         src_raw: &[u8],
         dst_raw: &[u8],
     ) -> Result<Self, BridgeError> {
-        let st = h3_from_bytes(src_tree_b3);
-        let dt = h3_from_bytes(dst_tree_b3);
-        if st != dt {
-            return Err(BridgeError::verification(format!(
-                "canonical tree BLAKE3 mismatch on commit {}: b3:{} != b3:{}",
-                src.to_hex(),
-                st.to_crockford(),
-                dt.to_crockford()
-            )));
-        }
-        let h3_s = h3_from_bytes(ctx.hash_commit(&build_canonical_commit_v3(&st, parent_h3s, src_raw)));
-        let h3_d = h3_from_bytes(ctx.hash_commit(&build_canonical_commit_v3(&dt, parent_h3s, dst_raw)));
-        if h3_s != h3_d {
-            return Err(BridgeError::verification(format!(
-                "canonical commit BLAKE3 H3 mismatch on {}: b3:{} != b3:{}",
-                src.to_hex(),
-                h3_s.to_crockford(),
-                h3_d.to_crockford()
-            )));
-        }
-        Ok(Self { src, dst, h3: h3_s })
+        let same = |what: &str, a: B3Digest, b: B3Digest| {
+            let differ =
+                || BridgeError::verification(format!("{what} of commit {} have different digests: {} != {}", src.to_hex(), Digest::new(a), Digest::new(b)));
+            if a == b { Ok(Digest::new(a)) } else { Err(differ()) }
+        };
+        same("the files", src_tree_b3, dst_tree_b3)?;
+        let [of_src, of_dst] = [src_raw, dst_raw].map(|raw| hash_commit(Format::B31, &canonical_commit(Format::B31, &src_tree_b3, parents, raw)));
+        Ok(Self { src, dst, digest: same("the two forms", of_src, of_dst)? })
     }
 
     pub const fn src(&self) -> GitOid {
@@ -73,8 +57,8 @@ impl VerifiedCommit {
         self.dst
     }
 
-    pub const fn h3(&self) -> H3Digest {
-        self.h3
+    pub const fn digest(&self) -> Digest {
+        self.digest
     }
 }
 
@@ -292,10 +276,11 @@ fn translate_bolt_links(
 ) -> Option<String> {
     let s = std::str::from_utf8(raw_val).ok()?;
     let toks: Vec<&str> = s.split(' ').collect();
-    if toks.len() < 3 || toks[0] != "blake3-v3" || toks[1] != src_fmt.as_str() {
+    // That of git-bolt 6, and that of versions 3 to 5. The digests are the same with either kind of ID.
+    if toks.len() < 3 || !["b31", "blake3-v3"].contains(&toks[0]) || toks[1] != src_fmt.as_str() {
         return None;
     }
-    let mut translated = format!("bolt-links blake3-v3 {}", dst_fmt.as_str());
+    let mut translated = format!("bolt-links {} {}", toks[0], dst_fmt.as_str());
     for tok in &toks[2..] {
         let (kind_oid, dig) = tok.split_once(':')?;
         if kind_oid.len() <= 2 || kind_oid.as_bytes()[1] != b'=' {
@@ -527,9 +512,12 @@ pub fn canonical_tag_metadata_bytes(parsed: &ParsedTag) -> Vec<u8> {
     out
 }
 
-pub fn mk_canon_entry(mode_raw: &[u8], name: Vec<u8>, target: CanonicalTreeTargetOid) -> Result<CanonicalTreeEntryOid, BridgeError> {
-    let (mode, mode_val) = canonicalize_mode(mode_raw).map_err(BridgeError::general)?;
-    Ok(CanonicalTreeEntryOid { mode, mode_val, name, target })
+/// The digest of a directory with these entries, for each of which `targets` has what is in it.
+pub fn hash_tree(entries: &[RawTreeEntry], targets: &[Target]) -> Result<B3Digest, BridgeError> {
+    let entry = |(entry, target): (&'_ RawTreeEntry, &Target)| Ok((canonicalize_mode(&entry.mode_raw)?.0.to_vec(), entry.name.clone(), *target));
+    let entries: Vec<(Vec<u8>, Vec<u8>, Target)> = entries.iter().zip(targets).map(entry).collect::<Result<_, String>>().map_err(BridgeError::general)?;
+    let entries: Vec<_> = entries.iter().map(|(mode, name, target)| (&mode[..], &name[..], *target)).collect();
+    canonical_tree(&entries).map(|raw| hash_directory(&raw)).map_err(BridgeError::general)
 }
 
 /// Iteratively compute canonical `b3_tree` for `root_tree_oid` using a heap work stack and
@@ -538,7 +526,6 @@ pub fn compute_tree_b3(
     repo_dir: &Path,
     reader: &mut BatchReader,
     fmt: ObjectFormat,
-    ctx: &ContextKeys,
     root_tree_oid: GitOid,
     blob_b3: &mut HashMap<GitOid, B3Digest>,
     tree_b3: &mut HashMap<GitOid, B3Digest>,
@@ -558,7 +545,7 @@ pub fn compute_tree_b3(
         oid: GitOid,
         entries: Vec<RawTreeEntry>,
         next_idx: usize,
-        canon: Vec<CanonicalTreeEntryOid>,
+        targets: Vec<Target>,
     }
 
     let mut stack: Vec<Frame> = Vec::new();
@@ -574,7 +561,7 @@ pub fn compute_tree_b3(
         }
         let entries = parse_raw_tree(&raw, fmt)?;
         let cap = entries.len();
-        stack.push(Frame { oid, entries, next_idx: 0, canon: Vec::with_capacity(cap) });
+        stack.push(Frame { oid, entries, next_idx: 0, targets: Vec::with_capacity(cap) });
         Ok(())
     };
 
@@ -598,7 +585,7 @@ pub fn compute_tree_b3(
                     None
                 };
                 if let Some(d) = resolved {
-                    frame.canon.push(mk_canon_entry(&entry.mode_raw, entry.name, CanonicalTreeTargetOid::Tree(d))?);
+                    frame.targets.push(Target::Directory(d));
                     frame.next_idx += 1;
                 } else {
                     push_tree(entry.oid, reader, &mut stack, &mut visiting)?;
@@ -617,21 +604,20 @@ pub fn compute_tree_b3(
                     if bkind != "blob" {
                         return Err(BridgeError::general(format!("expected blob {}, got {bkind}", entry.oid.to_hex())));
                     }
-                    let bd = ctx.hash_file(&braw);
+                    let bd = hash_file(&braw);
                     blob_b3.insert(entry.oid, bd);
                     if let Some((_, ref mut nc)) = shard_cache {
                         nc.push((entry.oid, bd));
                     }
                     bd
                 };
-                frame.canon.push(mk_canon_entry(&entry.mode_raw, entry.name, CanonicalTreeTargetOid::Blob(d))?);
+                frame.targets.push(Target::File(d));
                 frame.next_idx += 1;
             }
         } else {
             let done = stack.pop().expect("frame present");
             visiting.remove(&done.oid);
-            let canonical = encode_canonical_tree_oid(&done.canon).map_err(BridgeError::general)?;
-            let d = ctx.hash_dir(&canonical);
+            let d = hash_tree(&done.entries, &done.targets)?;
             tree_b3.insert(done.oid, d);
             if let Some((_, ref mut nc)) = shard_cache {
                 nc.push((done.oid, d));
@@ -711,5 +697,28 @@ mod tests {
             dp.to_hex()
         )));
         assert!(s.contains(&format!("bolt-links blake3-v3 sha256 t={}:{} p={}:{}", dt.to_hex(), "33".repeat(32), dp.to_hex(), "44".repeat(32))));
+    }
+
+    #[test]
+    fn stamps_of_both_formats_are_translated() {
+        let sha1 = |byte: &str| GitOid::from_hex(&byte.repeat(20), ObjectFormat::Sha1).unwrap();
+        let sha256 = |byte: &str| GitOid::from_hex(&byte.repeat(32), ObjectFormat::Sha256).unwrap();
+        let translate = |stamp: String| {
+            translate_bolt_links(stamp.as_bytes(), sha1("11"), &[sha1("22")], sha256("aa"), &[sha256("bb")], ObjectFormat::Sha1, ObjectFormat::Sha256)
+        };
+        let (tree, parent) = ("11".repeat(20), "22".repeat(20));
+        for name in ["b31", "blake3-v3"] {
+            let expected = format!("bolt-links {name} sha256 t={}:X p={}:Y", "aa".repeat(32), "bb".repeat(32));
+            assert_eq!(translate(format!("{name} sha1 t={tree}:X p={parent}:Y")), Some(expected));
+        }
+        // What nobody knows how to translate is left out: another format, one for the other kind of ID, and one that a rebase left behind.
+        for stamp in [
+            format!("b32 sha1 t={tree}:X p={parent}:Y"),
+            format!("b31 sha256 t={}:X", "aa".repeat(32)),
+            format!("b31 sha1 t={tree}:X p={}:Y", "33".repeat(20)),
+            format!("b31 sha1 t={}:X p={parent}:Y", "33".repeat(20)),
+        ] {
+            assert_eq!(translate(stamp.clone()), None, "{stamp}");
+        }
     }
 }

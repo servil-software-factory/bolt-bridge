@@ -4,15 +4,17 @@
 
 use crate::error::BridgeError;
 use crate::git::{RefTxOp, RepoPair, acquire_lock, is_reserved_bridge_ref};
-use crate::store::{build_index_commit, save_obj_b3_entries, save_rev_map_entries};
+use crate::store::{build_index_commit, current_index, save_obj_b3_entries, save_rev_map_entries};
 use crate::translate::{
-    MAX_TAG_DEPTH, VerifiedCommit, compute_tree_b3, extract_mergetag_targets, fail_submodule, mk_canon_entry, parse_commit_raw, parse_raw_tree, parse_tag_raw,
+    MAX_TAG_DEPTH, VerifiedCommit, compute_tree_b3, extract_mergetag_targets, fail_submodule, hash_tree, parse_commit_raw, parse_raw_tree, parse_tag_raw,
     rewrite_commit_bytes, rewrite_tag_bytes,
 };
 use flate2::{Compression, write::ZlibEncoder};
-use git_bolt::canonical::{B3Digest, CanonicalTreeTargetOid, ContextKeys, H3Digest, encode_canonical_tree_oid, sanitize_for_tty};
+use git_bolt::canonical::{Target, hash_file};
+use git_bolt::digest::B3Digest;
 use git_bolt::git::{GitOid, ObjectFormat};
 use git_bolt::index::{INDEX_REF, IndexRow};
+use git_bolt::text::sanitize_for_tty;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sha1::{Digest as _, Sha1};
@@ -299,7 +301,6 @@ pub fn cmd_migrate(
     });
     let mut cat_out = BufReader::with_capacity(1024 * 1024, cat.0.stdout.take().ok_or_else(|| BridgeError::general("missing cat-file stdout"))?);
 
-    let ctx = ContextKeys::new();
     let mut blob_map: FxHashMap<GitOid, (GitOid, B3Digest)> = FxHashMap::default();
     let mut tree_oids: Vec<GitOid> = Vec::new();
     let mut raw_trees: Vec<Vec<u8>> = Vec::new();
@@ -312,14 +313,13 @@ pub fn cmd_migrate(
     let flush_blobs = |batch: &mut Vec<(GitOid, Vec<u8>)>,
                        blob_map: &mut FxHashMap<GitOid, (GitOid, B3Digest)>,
                        writer: &Mutex<PackWriter>,
-                       dst_fmt: ObjectFormat,
-                       ctx: &ContextKeys|
+                       dst_fmt: ObjectFormat|
      -> Result<usize, BridgeError> {
         let items: Vec<(GitOid, GitOid, B3Digest, Vec<u8>)> = batch
             .par_drain(..)
             .map(|(soid, raw)| {
                 let doid = hash_git_object(dst_fmt, "blob", &raw);
-                let b3 = ctx.hash_file(&raw);
+                let b3 = hash_file(&raw);
                 let enc = encode_pack_entry(OBJ_BLOB, &raw)?;
                 Ok((soid, doid, b3, enc))
             })
@@ -362,7 +362,7 @@ pub fn cmd_migrate(
                 blob_batch_bytes += payload.len();
                 blob_batch.push((oid, payload));
                 if blob_batch.len() >= 2048 || blob_batch_bytes >= 32 * 1024 * 1024 {
-                    stats.blobs_migrated += flush_blobs(&mut blob_batch, &mut blob_map, &writer, pair.dst.fmt(), &ctx)?;
+                    stats.blobs_migrated += flush_blobs(&mut blob_batch, &mut blob_map, &writer, pair.dst.fmt())?;
                     blob_batch_bytes = 0;
                 }
             }
@@ -380,7 +380,7 @@ pub fn cmd_migrate(
         }
     }
     if !blob_batch.is_empty() {
-        stats.blobs_migrated += flush_blobs(&mut blob_batch, &mut blob_map, &writer, pair.dst.fmt(), &ctx)?;
+        stats.blobs_migrated += flush_blobs(&mut blob_batch, &mut blob_map, &writer, pair.dst.fmt())?;
     }
     let _ = feeder.join();
     let cat_status = cat.0.wait().map_err(|e| BridgeError::general(format!("wait cat-file: {e}")))?;
@@ -437,37 +437,37 @@ pub fn cmd_migrate(
             let soid = tree_oids[i];
             let entries = parse_raw_tree(&raw_trees[i], pair.src.fmt())?;
             let mut dst_raw = Vec::with_capacity(entries.len() * 48);
-            let mut canon_src = Vec::with_capacity(entries.len());
+            let mut src_targets = Vec::with_capacity(entries.len());
             for e in &entries {
                 let (doid, target) = if (e.mode & 0o170000) == 0o040000 {
                     let &(d, sb3, _) = tree_map.get(&e.oid).ok_or_else(|| BridgeError::general("missing child tree"))?;
-                    (d, CanonicalTreeTargetOid::Tree(sb3))
+                    (d, Target::Directory(sb3))
                 } else {
                     let &(d, b3) = blob_map.get(&e.oid).ok_or_else(|| BridgeError::general("missing child blob"))?;
-                    (d, CanonicalTreeTargetOid::Blob(b3))
+                    (d, Target::File(b3))
                 };
                 dst_raw.extend_from_slice(&e.mode_raw);
                 dst_raw.push(b' ');
                 dst_raw.extend_from_slice(&e.name);
                 dst_raw.push(0);
                 dst_raw.extend_from_slice(doid.as_bytes());
-                canon_src.push(mk_canon_entry(&e.mode_raw, e.name.clone(), target)?);
+                src_targets.push(target);
             }
             let doid = hash_git_object(pair.dst.fmt(), "tree", &dst_raw);
-            let src_b3 = ctx.hash_dir(&encode_canonical_tree_oid(&canon_src).map_err(BridgeError::general)?);
+            let src_b3 = hash_tree(&entries, &src_targets)?;
             let dst_parsed = parse_raw_tree(&dst_raw, pair.dst.fmt())?;
-            let mut canon_dst = Vec::with_capacity(dst_parsed.len());
-            for de in dst_parsed {
+            let mut dst_targets = Vec::with_capacity(dst_parsed.len());
+            for de in &dst_parsed {
                 let target = if (de.mode & 0o170000) == 0o040000 {
                     let &db3 = dst_tree_b3.get(&de.oid).ok_or_else(|| BridgeError::general("missing dst child tree b3"))?;
-                    CanonicalTreeTargetOid::Tree(db3)
+                    Target::Directory(db3)
                 } else {
                     let &db3 = dst_blob_b3.get(&de.oid).ok_or_else(|| BridgeError::general("missing dst child blob b3"))?;
-                    CanonicalTreeTargetOid::Blob(db3)
+                    Target::File(db3)
                 };
-                canon_dst.push(mk_canon_entry(&de.mode_raw, de.name, target)?);
+                dst_targets.push(target);
             }
-            let dst_b3 = ctx.hash_dir(&encode_canonical_tree_oid(&canon_dst).map_err(BridgeError::general)?);
+            let dst_b3 = hash_tree(&dst_parsed, &dst_targets)?;
             if src_b3 != dst_b3 {
                 return Err(BridgeError::verification(format!("tree BLAKE3 mismatch on {}", soid.to_hex())));
             }
@@ -546,7 +546,7 @@ pub fn cmd_migrate(
         Err(BridgeError::general(format!("nested annotated tag depth exceeds {MAX_TAG_DEPTH}")))
     };
 
-    // Phase 3: O(V + E) Kahn wave-parallel topological commit translation + non-tautological `VerifiedCommit` H3 check!
+    // Phase 3: O(V + E) Kahn wave-parallel topological commit translation + non-tautological `VerifiedCommit` check!
     let commit_oids: Vec<GitOid> = raw_commits.keys().copied().collect();
     let commit_idx: FxHashMap<GitOid, usize> = commit_oids.iter().enumerate().map(|(i, &o)| (o, i)).collect();
     let mut parsed_commits: Vec<crate::translate::ParsedCommit> = Vec::with_capacity(commit_oids.len());
@@ -592,7 +592,7 @@ pub fn cmd_migrate(
         pair: &RepoPair,
         parsed_tags: &mut FxHashMap<GitOid, crate::translate::ParsedTag>,
         src_reader_opt: &mut Option<crate::git::BatchReader>,
-        commit_map: &FxHashMap<GitOid, (GitOid, H3Digest)>,
+        commit_map: &FxHashMap<GitOid, (GitOid, B3Digest)>,
         tree_map: &FxHashMap<GitOid, (GitOid, B3Digest, B3Digest)>,
         blob_map: &FxHashMap<GitOid, (GitOid, B3Digest)>,
         tag_map: &mut FxHashMap<GitOid, (GitOid, usize)>,
@@ -669,7 +669,7 @@ pub fn cmd_migrate(
         Ok((doid, tag_depth))
     }
 
-    let mut commit_map: FxHashMap<GitOid, (GitOid, H3Digest)> = FxHashMap::with_capacity_and_hasher(commit_oids.len(), Default::default());
+    let mut commit_map: FxHashMap<GitOid, (GitOid, B3Digest)> = FxHashMap::with_capacity_and_hasher(commit_oids.len(), Default::default());
     let mut commit_wave: Vec<usize> = (0..commit_oids.len()).filter(|&i| commit_indeg[i] == 0).collect();
     let mut commits_done = 0usize;
     while !commit_wave.is_empty() {
@@ -699,11 +699,11 @@ pub fn cmd_migrate(
             let raw = &raw_commits[&soid];
             let &(dst_tree, src_tb3, dst_tb3) = tree_map.get(&parsed.tree).ok_or_else(|| BridgeError::general("missing translated commit tree"))?;
             let mut dst_parents = Vec::with_capacity(parsed.parents.len());
-            let mut parent_h3s = Vec::with_capacity(parsed.parents.len());
+            let mut parent_digests = Vec::with_capacity(parsed.parents.len());
             for &p in &parsed.parents {
                 let &(dp, ph3) = commit_map.get(&p).ok_or_else(|| BridgeError::general("missing translated parent"))?;
                 dst_parents.push(dp);
-                parent_h3s.push(ph3);
+                parent_digests.push(ph3);
             }
             let rewritten = rewrite_commit_bytes(parsed, dst_tree, &dst_parents, pair.src.fmt(), pair.dst.fmt(), |target, kind| match kind {
                 "commit" => {
@@ -719,7 +719,7 @@ pub fn cmd_migrate(
                 other => Err(BridgeError::general(format!("unsupported mergetag target type {other:?}"))),
             })?;
             let doid = hash_git_object(pair.dst.fmt(), "commit", &rewritten);
-            let witness = VerifiedCommit::verify(&ctx, soid, doid, src_tb3, dst_tb3, &parent_h3s, raw, &rewritten)?;
+            let witness = VerifiedCommit::verify(soid, doid, src_tb3, dst_tb3, &parent_digests, raw, &rewritten)?;
             let enc = encode_pack_entry(OBJ_COMMIT, &rewritten)?;
             Ok((witness, enc))
         };
@@ -731,7 +731,7 @@ pub fn cmd_migrate(
         let mut w = writer.lock().map_err(|_| BridgeError::general("pack writer mutex poisoned"))?;
         for (witness, enc) in built {
             w.write_encoded(witness.dst(), &enc)?;
-            commit_map.insert(witness.src(), (witness.dst(), witness.h3()));
+            commit_map.insert(witness.src(), (witness.dst(), witness.digest().bytes));
             stats.commits_migrated += 1;
         }
         commits_done += commit_wave.len();
@@ -819,8 +819,7 @@ pub fn cmd_migrate(
                 return Err(BridgeError::verification(format!("published pack tip {dst_ref} kind mismatch: expected commit, got {kind}")));
             }
             let parsed_dst = parse_commit_raw(&raw, pair.dst.fmt())?;
-            let actual_tree_b3 =
-                compute_tree_b3(pair.dst.dir(), &mut dst_reader, pair.dst.fmt(), &ctx, parsed_dst.tree, &mut verify_blobs, &mut verify_trees, None)?;
+            let actual_tree_b3 = compute_tree_b3(pair.dst.dir(), &mut dst_reader, pair.dst.fmt(), parsed_dst.tree, &mut verify_blobs, &mut verify_trees, None)?;
             let src_parsed = parse_commit_raw(
                 &pair.src.reader()?.read_object(&src_oid.to_hex())?.ok_or_else(|| BridgeError::general("missing src tip"))?.1,
                 pair.src.fmt(),
@@ -839,7 +838,7 @@ pub fn cmd_migrate(
             }
             d
         } else if let Some(&(d, expected_b3, _)) = tree_map.get(src_oid) {
-            let actual_b3 = compute_tree_b3(pair.dst.dir(), &mut dst_reader, pair.dst.fmt(), &ctx, d, &mut verify_blobs, &mut verify_trees, None)?;
+            let actual_b3 = compute_tree_b3(pair.dst.dir(), &mut dst_reader, pair.dst.fmt(), d, &mut verify_blobs, &mut verify_trees, None)?;
             if actual_b3 != expected_b3 {
                 return Err(BridgeError::verification(format!("independent destination tip tree BLAKE3 mismatch on {dst_ref}")));
             }
@@ -848,7 +847,7 @@ pub fn cmd_migrate(
             let (kind, raw) = dst_reader
                 .read_object(&d.to_hex())?
                 .ok_or_else(|| BridgeError::verification(format!("published pack missing migrated blob {} for {dst_ref}", d.to_hex())))?;
-            if kind != "blob" || ctx.hash_file(&raw) != expected_b3 {
+            if kind != "blob" || hash_file(&raw) != expected_b3 {
                 return Err(BridgeError::verification(format!("independent destination blob BLAKE3 mismatch on {dst_ref}")));
             }
             d
@@ -860,8 +859,8 @@ pub fn cmd_migrate(
         stats.refs_migrated += 1;
     }
 
-    let src_rev: Vec<(GitOid, H3Digest)> = commit_map.iter().map(|(&s, &(_, h))| (s, h)).collect();
-    let dst_rev: Vec<(GitOid, H3Digest)> = commit_map.iter().map(|(_, &(d, h))| (d, h)).collect();
+    let src_rev: Vec<(GitOid, B3Digest)> = commit_map.iter().map(|(&s, &(_, h))| (s, h)).collect();
+    let dst_rev: Vec<(GitOid, B3Digest)> = commit_map.iter().map(|(_, &(d, h))| (d, h)).collect();
     let mut src_obj: Vec<(GitOid, B3Digest)> = Vec::with_capacity(blob_map.len() + tree_map.len());
     let mut dst_obj: Vec<(GitOid, B3Digest)> = Vec::with_capacity(blob_map.len() + tree_map.len());
     for (&s, &(d, b3)) in &blob_map {
@@ -879,16 +878,16 @@ pub fn cmd_migrate(
 
     // Publish `src`'s content-addressed `refs/bolt/index` BEFORE committing `dst`'s refs so a
     // crash immediately after `dst` commits can NEVER leave `src` missing index entries!
-    let src_idx_rows: Vec<IndexRow> = src_rev.iter().map(|&(oid, h)| IndexRow { digest: *h.as_bytes(), oid }).collect();
-    let dst_idx_rows: Vec<IndexRow> = dst_rev.iter().map(|&(oid, h)| IndexRow { digest: *h.as_bytes(), oid }).collect();
+    let src_idx_rows: Vec<IndexRow> = src_rev.iter().map(|&(oid, h)| IndexRow { digest: h, oid }).collect();
+    let dst_idx_rows: Vec<IndexRow> = dst_rev.iter().map(|&(oid, h)| IndexRow { digest: h, oid }).collect();
     if !src_idx_rows.is_empty() {
         let cur_src_idx = pair.src.resolve_direct_ref(INDEX_REF)?;
-        let new_src_idx = build_index_commit(&pair.src, cur_src_idx, &src_idx_rows, all)?;
+        let new_src_idx = build_index_commit(&pair.src, current_index(&pair.src)?, &src_idx_rows, all)?;
         pair.src.update_refs_atomic(&[RefTxOp::Update { refname: INDEX_REF.to_owned(), expected_old: cur_src_idx, new_oid: new_src_idx }])?;
     }
     if !dst_idx_rows.is_empty() {
         let cur_dst_idx = pair.dst.resolve_direct_ref(INDEX_REF)?;
-        let new_dst_idx = build_index_commit(&pair.dst, cur_dst_idx, &dst_idx_rows, all)?;
+        let new_dst_idx = build_index_commit(&pair.dst, current_index(&pair.dst)?, &dst_idx_rows, all)?;
         dst_tx_ops.push(RefTxOp::Update { refname: INDEX_REF.to_owned(), expected_old: cur_dst_idx, new_oid: new_dst_idx });
     }
     pair.dst.update_refs_atomic(&dst_tx_ops)?;

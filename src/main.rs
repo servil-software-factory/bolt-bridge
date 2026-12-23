@@ -15,7 +15,7 @@ fn resolve_real_git() -> PathBuf {
 }
 
 fn usage() -> &'static str {
-    "bolt-bridge — linearizable bidirectional SHA-1 <-> SHA-256 Git bridge (verified by git-bolt 5.0)\n\
+    "bolt-bridge — linearizable bidirectional SHA-1 <-> SHA-256 Git bridge (verified by git-bolt 6)\n\
 \n\
 USAGE:\n\
   bolt-bridge init-pair <repo-a.git> <repo-b.git> [--lock <lockfile>] [--force]\n\

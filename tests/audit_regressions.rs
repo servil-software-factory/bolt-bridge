@@ -148,15 +148,15 @@ fn rejects_poisoned_refs_bolt_index_via_bolt_rev_cross_check() {
     bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
     bridge_ok(&home, &["migrate", srv1.to_str().unwrap(), srv2.to_str().unwrap(), "--all"]);
 
-    // Poison srv2's `refs/bolt/index` so c1's H3 points to c2's SHA-256 OID!
+    // Poison srv2's `refs/bolt/index` so c1's digest points to c2's SHA-256 OID!
     let c1_s1 = git(&srv1, &home, &["rev-parse", "refs/heads/main~1"]).trim().to_owned();
     let c2_s2 = git(&srv2, &home, &["rev-parse", "refs/heads/main"]).trim().to_owned();
     let mut r1 = git_bolt::git::GitRepo::open(Some(&srv1)).unwrap();
-    let (_, l1) = git_bolt::hooks::inspect_revision_links(&mut r1, &c1_s1, None, None, true, false).unwrap();
-    let c1_h3 = l1.unwrap().digest.unwrap();
+    let c1 = r1.rev_parse(&c1_s1).unwrap();
+    let digest = git_bolt::chain::Verifier::new(&mut r1, false).digest(&c1, git_bolt::digest::Scope::Commit, git_bolt::digest::Format::B31).unwrap();
     let wrong_oid = git_bolt::git::GitOid::from_hex(&c2_s2, git_bolt::git::ObjectFormat::Sha256).unwrap();
-    let bad_row = git_bolt::index::IndexRow { digest: *c1_h3.as_bytes(), oid: wrong_oid };
-    let shard = c1_h3.as_bytes()[0];
+    let bad_row = git_bolt::index::IndexRow { digest, oid: wrong_oid };
+    let shard = digest[0];
     let bad_blob = git_bolt::index::encode_shard(git_bolt::git::ObjectFormat::Sha256, shard, &[bad_row]).unwrap();
     let bad_blob_oid = git_in(&srv2, &home, &["hash-object", "-w", "--stdin"], &bad_blob).trim().to_owned();
     let bad_tree = git_in(&srv2, &home, &["mktree"], format!("100644 blob {bad_blob_oid}\t{shard:02x}\n").as_bytes()).trim().to_owned();
@@ -164,7 +164,7 @@ fn rejects_poisoned_refs_bolt_index_via_bolt_rev_cross_check() {
         &srv2,
         &home,
         &["hash-object", "-t", "commit", "-w", "--stdin"],
-        format!("tree {bad_tree}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000\n\ngit-bolt index v2\n")
+        format!("tree {bad_tree}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000\n\ngit-bolt index v3 (b31)\n")
             .as_bytes(),
     )
     .trim()
@@ -177,7 +177,7 @@ fn rejects_poisoned_refs_bolt_index_via_bolt_rev_cross_check() {
     let push = git_raw_in(&c1_clone, &home, &["push", "origin", &format!("{c1_s1}:refs/heads/poison-test")], None);
     assert!(!push.status.success(), "push relying on poisoned refs/bolt/index must fail closed");
     assert!(
-        String::from_utf8_lossy(&push.stderr).contains("mismatched peer commit"),
+        String::from_utf8_lossy(&push.stderr).contains("refs/bolt/index says that"),
         "expected mismatch diagnostic, got: {}",
         String::from_utf8_lossy(&push.stderr)
     );

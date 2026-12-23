@@ -32,6 +32,6 @@ All measurements below were collected on bare-metal **`AMD Ryzen Threadripper PR
 ## 2. Why Live Pushes Stay Under 70 ms Even on Million-Commit Monorepos
 
 Live `pre-receive` pushes do **zero** full-history walks and **zero** full-tree hashes:
-1. **O(1) parent resolution:** Single-shard binary search in `bolt-rev/<xx>` + single-shard lookup in peer `refs/bolt/index` (`GBIX` v2).
+1. **O(1) parent resolution:** Single-shard binary search in `bolt-rev/<xx>` + single-shard lookup in peer `refs/bolt/index`.
 2. **O(delta) tree translation & BLAKE3 hashing:** Multi-parent tree delta porting reuses every unchanged subtree & blob directly from parent `(src_tree, dst_tree)` pairs, and `bolt-obj-b3/<xx>` caches subtree BLAKE3 digests — so modifying 1 file in a 97,000-file Linux tree only hashes the ~5 changed path nodes.
 3. **Dirty-shard index publishing:** Only the `<00..ff>` shards touched by the newly pushed commits are rewritten.

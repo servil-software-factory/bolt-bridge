@@ -1,34 +1,31 @@
 //! Crash-only, BLAKE3-checksummed pure-binary local reverse stores (`bolt-rev`, `bolt-obj-b3`)
-//! with per-session shard caching, plus `git-bolt 5.0` `refs/bolt/index` (`GBIX` v2) single-shard
+//! with per-session shard caching, plus `refs/bolt/index` of `git-bolt` 6 (`SPEC.md` §6) single-shard
 //! lookup and pure object-building commit constructor (atomic ref publication left to caller!).
 
 use crate::error::BridgeError;
 use crate::git::{BatchReader, Repo, TempDir, atomic_write_bytes, refuse_symlink};
-use git_bolt::base32::to_crockford_32;
-use git_bolt::canonical::{B3Digest, ContextKeys, H3Digest};
-use git_bolt::git::{GitOid, ObjectFormat};
-use git_bolt::hex::to_hex;
-use git_bolt::index::{IndexQuery, IndexRow, ShardLookup, decode_shard, encode_shard, lookup_shard};
+use git_bolt::canonical::hash_with_context;
+use git_bolt::chain::Verifier;
+use git_bolt::digest::{B3Digest, Digest, Format, Scope};
+use git_bolt::error::BoltError;
+use git_bolt::git::{GitOid, GitRepo, ObjectFormat};
+use git_bolt::index::{INDEX_REF, IndexRow, decode_shard, encode_shard};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const REV_MAGIC: &[u8; 4] = b"BBRV";
-const REV_VERSION: u8 = 1;
+/// Version 1 had the digests of git-bolt 5. Such a file is no error, but nothing in it is used.
+const REV_VERSION: u8 = 2;
 const REV_HEADER_LEN: usize = 8;
+pub const ALL_COMMITS: &[&str] = &["rev-list", "--branches", "--tags"];
+/// What the commit of an index ends in.
+const INDEX_MESSAGE: &str = "\n\ngit-bolt index v3 (b31)\n";
 const REV_CHECKSUM_LEN: usize = 32;
-const REV_CHECKSUM_CTX: &[u8] = b"bolt-bridge reverse shard v1\0";
+const REV_CHECKSUM_CTX: &str = "bolt-bridge reverse shard v2";
 
-/// Construct a typed `H3Digest` from 32 raw digest bytes.
-pub fn h3_from_bytes(bytes: [u8; 32]) -> H3Digest {
-    H3Digest::from_hex(&to_hex(&bytes)).expect("32 bytes always produce valid 64-char hex")
-}
-
-fn shard_checksum(body: &[u8]) -> [u8; 32] {
-    let mut framed = Vec::with_capacity(REV_CHECKSUM_CTX.len() + body.len());
-    framed.extend_from_slice(REV_CHECKSUM_CTX);
-    framed.extend_from_slice(body);
-    ContextKeys::new().hash_file(&framed)
+fn is_of_version_1(raw: &[u8]) -> bool {
+    raw.starts_with(REV_MAGIC) && raw.get(4) == Some(&1)
 }
 
 fn encode_rev_shard(fmt: ObjectFormat, shard: u8, rows: &[(Vec<u8>, [u8; 32])]) -> Vec<u8> {
@@ -45,7 +42,7 @@ fn encode_rev_shard(fmt: ObjectFormat, shard: u8, rows: &[(Vec<u8>, [u8; 32])]) 
         buf.extend_from_slice(tail);
         buf.extend_from_slice(digest);
     }
-    let mac = shard_checksum(&buf);
+    let mac = hash_with_context(REV_CHECKSUM_CTX, &buf);
     buf.extend_from_slice(&mac);
     buf
 }
@@ -58,7 +55,7 @@ fn decode_rev_shard_checked<'a>(raw: &'a [u8], fmt: ObjectFormat, shard: u8, lab
     if &body[0..4] != REV_MAGIC || body[4] != REV_VERSION || body[5] != fmt.oid_len() as u8 || body[6] != shard || body[7] != 0 {
         return Err(BridgeError::corrupt_store(format!("{label} shard {shard:02x}: invalid header")));
     }
-    let expected = shard_checksum(body);
+    let expected = hash_with_context(REV_CHECKSUM_CTX, body);
     if mac != expected.as_slice() {
         return Err(BridgeError::corrupt_store(format!("{label} shard {shard:02x}: BLAKE3 checksum mismatch")));
     }
@@ -120,8 +117,7 @@ impl ShardCache {
             refuse_symlink(&p)?;
             let entry = if p.exists() {
                 let raw = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
-                let payload = decode_rev_shard_checked(&raw, oid.format(), shard, subdir)?;
-                Some(payload.to_vec())
+                if is_of_version_1(&raw) { None } else { Some(decode_rev_shard_checked(&raw, oid.format(), shard, subdir)?.to_vec()) }
             } else {
                 None
             };
@@ -156,7 +152,7 @@ fn save_sharded_kv(repo: &Path, subdir: &str, fmt: ObjectFormat, entries: &[(Git
         let mut merged = added.clone();
         if !rebuild && p.exists() {
             let prev = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
-            let payload = decode_rev_shard_checked(&prev, fmt, shard, subdir)?;
+            let payload = if is_of_version_1(&prev) { &[] } else { decode_rev_shard_checked(&prev, fmt, shard, subdir)? };
             for chunk in payload.chunks_exact(stride) {
                 let mut d = [0u8; 32];
                 d.copy_from_slice(&chunk[tail_len..]);
@@ -172,8 +168,8 @@ fn save_sharded_kv(repo: &Path, subdir: &str, fmt: ObjectFormat, entries: &[(Git
                 if last.1 != row.1 {
                     return Err(BridgeError::verification(format!(
                         "{subdir} shard {shard:02x}: conflicting BLAKE3 digests for same Git OID ({} vs {})",
-                        to_crockford_32(&last.1),
-                        to_crockford_32(&row.1)
+                        Digest::new(last.1),
+                        Digest::new(row.1)
                     )));
                 }
                 continue;
@@ -201,15 +197,13 @@ fn save_sharded_kv(repo: &Path, subdir: &str, fmt: ObjectFormat, entries: &[(Git
     Ok(())
 }
 
-pub fn save_rev_map_entries(repo: &Path, fmt: ObjectFormat, entries: &[(GitOid, H3Digest)], rebuild: bool) -> Result<(), BridgeError> {
-    let raw: Vec<(GitOid, [u8; 32])> = entries.iter().map(|&(o, h)| (o, *h.as_bytes())).collect();
-    save_sharded_kv(repo, "bolt-rev", fmt, &raw, rebuild)
+pub fn save_rev_map_entries(repo: &Path, fmt: ObjectFormat, entries: &[(GitOid, B3Digest)], rebuild: bool) -> Result<(), BridgeError> {
+    save_sharded_kv(repo, "bolt-rev", fmt, entries, rebuild)
 }
 
 #[cfg(test)]
-pub fn lookup_rev_h3(repo: &Path, oid: GitOid) -> Result<Option<H3Digest>, BridgeError> {
-    let mut cache = ShardCache::default();
-    Ok(cache.lookup(repo, "bolt-rev", oid)?.map(h3_from_bytes))
+fn lookup_rev(repo: &Path, oid: GitOid) -> Result<Option<B3Digest>, BridgeError> {
+    ShardCache::default().lookup(repo, "bolt-rev", oid)
 }
 
 pub fn save_obj_b3_entries(repo: &Path, fmt: ObjectFormat, entries: &[(GitOid, B3Digest)], rebuild: bool) -> Result<(), BridgeError> {
@@ -231,6 +225,9 @@ pub fn count_rev_entries(repo: &Path, subdir: &str, fmt: ObjectFormat) -> Result
             continue;
         }
         let raw = fs::read(&p).map_err(|e| BridgeError::corrupt_store(format!("read {}: {e}", p.display())))?;
+        if is_of_version_1(&raw) {
+            continue;
+        }
         let payload = decode_rev_shard_checked(&raw, fmt, shard, subdir)?;
         shards += 1;
         rows += payload.len() / stride;
@@ -238,26 +235,58 @@ pub fn count_rev_entries(repo: &Path, subdir: &str, fmt: ObjectFormat) -> Result
     Ok((shards, rows))
 }
 
-/// O(1) single-shard lookup `H3 -> GitOid` in `repo`'s `refs/bolt/index` (`GBIX` v2).
-pub fn lookup_index_h3(reader: &mut BatchReader, fmt: ObjectFormat, idx_commit: GitOid, h3: H3Digest) -> Result<Option<GitOid>, BridgeError> {
-    let b = h3.as_bytes();
-    let spec = format!("{}:{:02x}", idx_commit.to_hex(), b[0]);
+/// Finds the commit with a digest in the index of a repository.
+pub fn lookup_index(reader: &mut BatchReader, fmt: ObjectFormat, idx_commit: GitOid, digest: B3Digest) -> Result<Option<GitOid>, BridgeError> {
+    let spec = format!("{}:{:02x}", idx_commit.to_hex(), digest[0]);
     let Some((kind, raw)) = reader.read_object(&spec)? else {
         return Ok(None);
     };
     if kind != "blob" {
         return Err(BridgeError::corrupt_store(format!("expected blob at {spec}, got {kind}")));
     }
-    let q = IndexQuery::parse(&to_crockford_32(b)).map_err(|e| BridgeError::general(e.to_string()))?;
-    match lookup_shard(&raw, fmt, &q).map_err(|e| BridgeError::corrupt_store(e.to_string()))? {
-        ShardLookup::Found { oids, .. } => Ok(oids.into_iter().next()),
-        ShardLookup::NotFound => Ok(None),
-        ShardLookup::Ambiguous(_) => Err(BridgeError::corrupt_store("exact 52-char Crockford lookup cannot be ambiguous")),
+    let rows = decode_shard(&raw, fmt, digest[0]).map_err(|e| BridgeError::corrupt_store(format!("{spec}: {e}")))?;
+    let at = rows.partition_point(|row| row.digest < digest);
+    Ok(rows.get(at).filter(|row| row.digest == digest).map(|row| row.oid))
+}
+
+/// The index of a repository, unless there is none, or one with the digests of `git-bolt` 5.
+pub fn current_index(repo: &Repo) -> Result<Option<GitOid>, BridgeError> {
+    let Some(index) = repo.resolve_direct_ref(INDEX_REF)? else { return Ok(None) };
+    let is_new = repo.reader()?.read_object(&index.to_hex())?.is_some_and(|(kind, raw)| kind == "commit" && raw.ends_with(INDEX_MESSAGE.as_bytes()));
+    Ok(is_new.then_some(index))
+}
+
+/// The same, but then this makes one of all commits that branches and tags lead to. No ref leads to it yet.
+pub fn index_or_new(repo: &Repo) -> Result<GitOid, BridgeError> {
+    match current_index(repo)? {
+        Some(index) => Ok(index),
+        None => build_index_commit(repo, None, &rows_of(repo, &repo.run(ALL_COMMITS, None)?)?, true),
     }
 }
 
-/// Build immutable `GBIX` v2 shard blobs, root tree, and deterministic `0 +0000` orphan index
-/// commit (`"git-bolt index v2\n"`) in `repo` WITHOUT mutating `refs/bolt/index`!
+/// The commits that `git rev-list` found, with their digests. Those that are not in `bolt-rev` are computed, and are there then.
+pub fn rows_of(repo: &Repo, rev_list: &[u8]) -> Result<Vec<IndexRow>, BridgeError> {
+    let mut opened = GitRepo::open(Some(repo.dir()))?;
+    let mut verifier = Verifier::new(&mut opened, false);
+    let (mut known, mut rows, mut computed) = (ShardCache::default(), Vec::new(), Vec::new());
+    for line in String::from_utf8_lossy(rev_list).lines() {
+        let oid = GitOid::from_hex(line, repo.fmt())?;
+        let digest = match known.lookup(repo.dir(), "bolt-rev", oid)? {
+            Some(digest) => digest,
+            None => {
+                let digest = verifier.digest(&oid, Scope::Commit, Format::B31).map_err(BoltError::from)?;
+                computed.push((oid, digest));
+                digest
+            }
+        };
+        rows.push(IndexRow { digest, oid });
+    }
+    save_rev_map_entries(repo.dir(), repo.fmt(), &computed, false)?;
+    Ok(rows)
+}
+
+/// Build the files, the directory and the commit of an index (`SPEC.md` §6 of `git-bolt`) in `repo`, WITHOUT mutating
+/// `refs/bolt/index`!
 /// Callers stage the returned commit OID inside their atomic `update_refs_atomic` transaction
 /// alongside application refs.
 pub fn build_index_commit(repo: &Repo, existing_idx: Option<GitOid>, new_rows: &[IndexRow], rebuild: bool) -> Result<GitOid, BridgeError> {
@@ -331,10 +360,8 @@ pub fn build_index_commit(repo: &Repo, existing_idx: Option<GitOid>, new_rows: &
         tree_in.push_str(&format!("100644 blob {}\t{sb:02x}\n", oid.to_hex()));
     }
     let root_tree = GitOid::from_hex(String::from_utf8_lossy(&repo.run(&["mktree"], Some(tree_in.as_bytes()))?).trim(), fmt).map_err(BridgeError::general)?;
-    let commit_raw = format!(
-        "tree {}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000\n\ngit-bolt index v2\n",
-        root_tree.to_hex()
-    );
+    let commit_raw =
+        format!("tree {}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000{INDEX_MESSAGE}", root_tree.to_hex());
     GitOid::from_hex(String::from_utf8_lossy(&repo.run(&["hash-object", "-t", "commit", "-w", "--stdin"], Some(commit_raw.as_bytes()))?).trim(), fmt)
         .map_err(BridgeError::general)
 }
@@ -348,21 +375,27 @@ mod tests {
         let td = TempDir::create("rev-shard-test").unwrap();
         let o1 = GitOid::from_hex(&"ab".repeat(20), ObjectFormat::Sha1).unwrap();
         let o2 = GitOid::from_hex(&format!("ab{}", "cd".repeat(19)), ObjectFormat::Sha1).unwrap();
-        let h1 = h3_from_bytes([0x11; 32]);
-        let h2 = h3_from_bytes([0x22; 32]);
+        let (h1, h2) = ([0x11; 32], [0x22; 32]);
         save_rev_map_entries(td.path(), ObjectFormat::Sha1, &[(o2, h2), (o1, h1)], true).unwrap();
-        assert_eq!(lookup_rev_h3(td.path(), o1).unwrap(), Some(h1));
-        assert_eq!(lookup_rev_h3(td.path(), o2).unwrap(), Some(h2));
+        assert_eq!(lookup_rev(td.path(), o1).unwrap(), Some(h1));
+        assert_eq!(lookup_rev(td.path(), o2).unwrap(), Some(h2));
 
-        let h_bad = h3_from_bytes([0x99; 32]);
-        let err = save_rev_map_entries(td.path(), ObjectFormat::Sha1, &[(o1, h_bad)], false).unwrap_err();
+        let err = save_rev_map_entries(td.path(), ObjectFormat::Sha1, &[(o1, [0x99; 32])], false).unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Verification);
 
         let shard_path = td.path().join("bolt-rev/ab");
         let mut bytes = fs::read(&shard_path).unwrap();
         bytes[10] ^= 0x01;
         fs::write(&shard_path, &bytes).unwrap();
-        let err = lookup_rev_h3(td.path(), o1).unwrap_err();
+        let err = lookup_rev(td.path(), o1).unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::CorruptStore);
+
+        // One of version 1 has the digests of git-bolt 5, so it counts for nothing, and is replaced.
+        bytes[4] = 1;
+        fs::write(&shard_path, &bytes).unwrap();
+        assert_eq!(lookup_rev(td.path(), o1).unwrap(), None);
+        assert_eq!(count_rev_entries(td.path(), "bolt-rev", ObjectFormat::Sha1).unwrap(), (0, 0));
+        save_rev_map_entries(td.path(), ObjectFormat::Sha1, &[(o2, [0x33; 32])], false).unwrap();
+        assert_eq!([o1, o2].map(|oid| lookup_rev(td.path(), oid).unwrap()), [None, Some([0x33; 32])]);
     }
 }

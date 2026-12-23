@@ -8,7 +8,7 @@ import tomllib
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-CROCKFORD_52 = r"[0-9a-hjkmnp-tv-z]{51}[0g]"
+CROCKFORD_52 = r"[0-9a-hjkmnp-tv-z]{51}[1h]"
 RELEASE = re.compile(rf"([0-9]+\.[0-9]+\.[0-9]+)(?:\+(b3-{CROCKFORD_52}|dev))?")
 
 
@@ -21,7 +21,7 @@ def bolt_b3_id(rev: str) -> str:
     p = subprocess.run([exe, "id", rev], check=True, capture_output=True, text=True)
     out = p.stdout.strip().splitlines()[-1].strip().removeprefix("b3:")
     if not re.fullmatch(CROCKFORD_52, out):
-        sys.exit(f"unexpected git-bolt 5.0+ id output for {rev!r}: {out!r}")
+        sys.exit(f"unexpected output of git-bolt id (version 6 or later is needed) for {rev!r}: {out!r}")
     return out
 
 

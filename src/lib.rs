@@ -1,5 +1,5 @@
 //! `bolt-bridge` — linearizable bidirectional SHA-1 <-> SHA-256 Git bridge and migration tool
-//! verified by canonical 256-bit BLAKE3 (`git-bolt` 5.0).
+//! verified by canonical 256-bit BLAKE3 (`git-bolt` 6).
 //!
 //! Public entry points map 1-to-1 to the CLI commands:
 //! - [`init_pair`] — initialize missing opposite-format bare peer & install hooks

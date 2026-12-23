@@ -2,7 +2,9 @@
 //! plain Git clients, git-bolt 5.0 clients, concurrent push races, multi-ref atomicity,
 //! branch deletes, and non-fast-forward conflict rejection.
 
-use git_bolt::git::resolve_real_git;
+use git_bolt::chain::{Stamp, Verifier};
+use git_bolt::digest::{Digest, Format, Scope};
+use git_bolt::git::{GitRepo, resolve_real_git};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -258,8 +260,8 @@ fn concurrent_sha1_vs_sha256_push_races_preserve_linearizability() {
 }
 
 #[test]
-fn git_bolt_v5_stamped_commits_and_gbix_v2_index_interoperate_across_sha1_and_sha256() {
-    let td = TestDir::create("gitbolt-v5-interop");
+fn stamps_and_the_index_of_git_bolt_work_on_both_sides() {
+    let td = TestDir::create("git-bolt-interop");
     let home = td.path().join("home");
     let srv1 = td.path().join("srv1.git");
     let srv2 = td.path().join("srv2.git");
@@ -276,41 +278,133 @@ fn git_bolt_v5_stamped_commits_and_gbix_v2_index_interoperate_across_sha1_and_sh
     bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap(), "--lock", lock.to_str().unwrap()]);
     bridge_ok(&home, &["migrate", srv1.to_str().unwrap(), srv2.to_str().unwrap(), "--all"]);
 
-    // Verify `git-bolt` library itself can lookup the migrated commit inside BOTH servers' `refs/bolt/index` (GBIX v2)!
-    let mut r1 = git_bolt::git::GitRepo::open(Some(&srv1)).unwrap();
-    let mut r2 = git_bolt::git::GitRepo::open(Some(&srv2)).unwrap();
-    let (_, l1) = git_bolt::hooks::inspect_revision_links(&mut r1, "refs/heads/main", None, None, true, false).unwrap();
-    let h3_str = l1.unwrap().digest.unwrap().to_crockford();
-    let q = git_bolt::index::IndexQuery::parse(&h3_str[..12]).unwrap();
-    let opts = git_bolt::index::LookupOptions { hint_only: false, allow_shallow: false, strict: false };
-    let lu1 = git_bolt::index::lookup_index(&mut r1, &q, &opts).unwrap();
-    let lu2 = git_bolt::index::lookup_index(&mut r2, &q, &opts).unwrap();
-    assert_eq!(lu1.source, git_bolt::index::LookupSource::Index);
-    assert_eq!(lu2.source, git_bolt::index::LookupSource::Index);
-    assert_eq!(lu1.digest, lu2.digest);
-    assert_eq!(lu1.git_oid.to_hex(), git(&srv1, &home, &["rev-parse", "refs/heads/main"]).trim());
-    assert_eq!(lu2.git_oid.to_hex(), git(&srv2, &home, &["rev-parse", "refs/heads/main"]).trim());
+    // `git-bolt` itself finds the commit by its digest in the index of either server.
+    let open = |dir: &std::path::Path| GitRepo::open(Some(dir)).unwrap();
+    let id = |dir: &std::path::Path, rev: &str| git(dir, &home, &["rev-parse", rev]).trim().to_owned();
+    let digest = |dir: &std::path::Path, rev: &str| {
+        let oid = open(dir).rev_parse(rev).unwrap();
+        Digest::new(Verifier::new(&mut open(dir), false).digest(&oid, Scope::Commit, Format::B31).unwrap())
+    };
+    let found = |dir: &std::path::Path, digest: Digest| git_bolt::index::lookup(&mut open(dir), &digest.text()[..12].parse().unwrap()).unwrap().to_hex();
+    let root = digest(&srv1, "refs/heads/main");
+    assert_eq!(root, digest(&srv2, "refs/heads/main"));
+    for dir in [&srv1, &srv2] {
+        assert_eq!(found(dir, root), id(dir, "refs/heads/main"));
+    }
 
-    // Also test a commit carrying real `bolt-links blake3-v3 sha1` header pushed through the bridge -> translated to `sha256` & verified strict!
+    // A commit with a stamp of git-bolt 6, and one with a stamp of git-bolt 5, which has the same digests here:
+    // only their text is different, and the one of its files is the same in every version.
     let c1 = td.path().join("c1");
     git(td.path(), &home, &["clone", "-q", srv1.to_str().unwrap(), c1.to_str().unwrap()]);
-    let plain_hex = write_and_commit(&c1, &home, "b.txt", "stamped\n", "plain before stamp");
-    let plain_oid = git_bolt::git::GitOid::from_hex(&plain_hex, git_bolt::git::ObjectFormat::Sha1).unwrap();
-    // Stamp commit via git-bolt's own library API and move HEAD to it!
-    let mut rc1 = git_bolt::git::GitRepo::open(Some(&c1)).unwrap();
-    let stamped_sha1 = git_bolt::chain::add_blake3_headers_to_commit(&mut rc1, &plain_oid).unwrap();
-    git(&c1, &home, &["reset", "-q", "--hard", &stamped_sha1.to_hex()]);
-    assert!(git(&c1, &home, &["cat-file", "commit", &stamped_sha1.to_hex()]).contains("bolt-links blake3-v3 sha1"));
+    let plain = write_and_commit(&c1, &home, "b.txt", "stamped\n", "plain before stamp");
+    let plain = git_bolt::git::GitOid::from_hex(&plain, git_bolt::git::ObjectFormat::Sha1).unwrap();
+    let stamped = git_bolt::chain::stamp_commit(&mut open(&c1), &plain).unwrap().to_hex();
+    git(&c1, &home, &["reset", "-q", "--hard", &stamped]);
+    assert!(git(&c1, &home, &["cat-file", "commit", &stamped]).contains("\nbolt-links b31 sha1 t="));
     git(&c1, &home, &["push", "-q", "origin", "main"]);
+    let raw = git(&srv2, &home, &["cat-file", "commit", "refs/heads/main"]);
+    assert!(raw.contains("\nbolt-links b31 sha256 t="), "expected a stamp with the IDs of that repository, got:\n{raw}");
+    let mut there = open(&srv2);
+    let oid = there.rev_parse("refs/heads/main").unwrap();
+    assert_eq!(Verifier::new(&mut there, false).commit(&oid).unwrap().stamp, Stamp::Verified);
+    assert_eq!(digest(&srv1, "refs/heads/main"), digest(&srv2, "refs/heads/main"));
 
-    // Verify the bridged commit on the SHA-256 server carries a valid translated `bolt-links blake3-v3 sha256` header AND passes strict check!
-    let bridged_sha256 = git(&srv2, &home, &["rev-parse", "refs/heads/main"]).trim().to_owned();
-    let raw2 = git(&srv2, &home, &["cat-file", "commit", &bridged_sha256]);
-    assert!(raw2.contains("bolt-links blake3-v3 sha256"), "expected translated sha256 bolt-links header, got:\n{raw2}");
-    let (rep2, links2) = git_bolt::hooks::inspect_revision_links(&mut r2, "refs/heads/main", None, None, true, false).unwrap();
-    assert_eq!(rep2.status, git_bolt::chain::CommitmentStatus::Verified);
-    let (_, links1_new) = git_bolt::hooks::inspect_revision_links(&mut r1, "refs/heads/main", None, None, true, false).unwrap();
-    assert_eq!(links1_new.unwrap().digest, links2.unwrap().digest, "stamped commit canonical H3 must match across SHA-1 and SHA-256");
+    // The hooks bring the index up to date.
+    let (tree, parent) = (id(&c1, "HEAD^{tree}"), id(&c1, "HEAD"));
+    let hex = |byte: &str| byte.repeat(32);
+    let old = format!(
+        "tree {tree}\nparent {parent}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\nbolt-links blake3-v3 sha1 t={tree}:{} p={parent}:{}\n\nold\n",
+        hex("11"),
+        hex("22")
+    );
+    fs::write(td.path().join("old"), old).unwrap();
+    let old = git(&c1, &home, &["hash-object", "-t", "commit", "-w", td.path().join("old").to_str().unwrap()]).trim().to_owned();
+    git(&c1, &home, &["push", "-q", "origin", &format!("{old}:refs/heads/main")]);
+    let raw = git(&srv2, &home, &["cat-file", "commit", "refs/heads/main"]);
+    let (tree, parent) = (id(&srv2, "refs/heads/main^{tree}"), id(&srv2, "refs/heads/main~1"));
+    assert!(raw.contains(&format!("\nbolt-links blake3-v3 sha256 t={tree}:{} p={parent}:{}\n", hex("11"), hex("22"))), "{raw}");
+    for dir in [&srv1, &srv2] {
+        assert_eq!(found(dir, digest(dir, "refs/heads/main")), id(dir, "refs/heads/main"));
+        assert_eq!(found(dir, root), id(dir, "refs/heads/main~2"));
+    }
+}
+
+/// `bolt-bridge` with `git-bolt` 5 kept other digests, and an index with them. A pair from that time goes on without
+/// any command: what was kept is ignored, and made anew with the next push.
+#[test]
+fn a_pair_from_the_time_of_git_bolt_5_goes_on() {
+    let td = TestDir::create("from-git-bolt-5");
+    let home = td.path().join("home");
+    let (seed, srv1, srv2) = (td.path().join("seed"), td.path().join("srv1.git"), td.path().join("srv2.git"));
+    fs::create_dir_all(&seed).unwrap();
+    git(&seed, &home, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    write_and_commit(&seed, &home, "a.txt", "root\n", "root");
+    write_and_commit(&seed, &home, "a.txt", "second\n", "second");
+    fs::create_dir_all(&srv1).unwrap();
+    git(&srv1, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&seed, &home, &["push", "-q", srv1.to_str().unwrap(), "main"]);
+    bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+    bridge_ok(&home, &["migrate", srv1.to_str().unwrap(), srv2.to_str().unwrap(), "--all"]);
+    let before = git(&srv2, &home, &["rev-list", "refs/heads/main"]);
+    for dir in [&srv1, &srv2] {
+        for store in ["bolt-rev", "bolt-obj-b3"] {
+            for file in fs::read_dir(dir.join(store)).unwrap().map(|file| file.unwrap().path()) {
+                let mut raw = fs::read(&file).unwrap();
+                raw[4] = 1;
+                fs::write(&file, raw).unwrap();
+            }
+        }
+        // The files of its index say that they are of version 2.
+        let files = td.path().join("index-v2");
+        fs::create_dir_all(&files).unwrap();
+        for name in git(dir, &home, &["ls-tree", "--name-only", "refs/bolt/index"]).lines() {
+            let mut raw = git_raw(dir, &home, &["cat-file", "blob", &format!("refs/bolt/index:{name}")]).stdout;
+            raw[4] = 2;
+            fs::write(files.join(name), raw).unwrap();
+        }
+        let (git_dir, work_tree) = (format!("--git-dir={}", dir.display()), format!("--work-tree={}", files.display()));
+        git(dir, &home, &[&git_dir, &work_tree, "add", "-A"]);
+        let tree = git(dir, &home, &["write-tree"]);
+        fs::remove_file(dir.join("index")).unwrap();
+        fs::remove_dir_all(&files).unwrap();
+        let old = git(dir, &home, &["-c", "user.name=git-bolt", "-c", "user.email=x@y", "commit-tree", "-m", "git-bolt index v2", tree.trim()]);
+        git(dir, &home, &["update-ref", "refs/bolt/index", old.trim()]);
+    }
+
+    let has_the_new_index = |dir: &std::path::Path, revs: &[&str]| {
+        assert!(git(dir, &home, &["log", "-1", "--format=%s", "refs/bolt/index"]).starts_with("git-bolt index v3"));
+        let mut repo = GitRepo::open(Some(dir)).unwrap();
+        for rev in revs {
+            let oid = repo.rev_parse(rev).unwrap();
+            let digest = Digest::new(Verifier::new(&mut repo, false).digest(&oid, Scope::Commit, Format::B31).unwrap());
+            assert_eq!(git_bolt::index::lookup(&mut repo, &digest.text().parse().unwrap()).unwrap(), oid, "{rev}");
+        }
+    };
+    // `sync` replaces the index even if there is nothing else to do, and translates only what is new. (Here with copies of the pair.)
+    write_and_commit(&seed, &home, "a.txt", "third\n", "third");
+    for (name, new, revs) in [("nothing-new", 0, &["main", "main~1"][..]), ("one-commit", 1, &["main", "main~1", "main~2"])] {
+        let copies = [&srv1, &srv2].map(|dir| {
+            let copy = td.path().join(name).join(dir.file_name().unwrap());
+            fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            git(td.path(), &home, &["clone", "-q", "--mirror", dir.to_str().unwrap(), copy.to_str().unwrap()]);
+            copy
+        });
+        if new == 1 {
+            git(&seed, &home, &["push", "-q", copies[0].to_str().unwrap(), "main"]);
+        }
+        let said = bridge_ok(&home, &["sync", copies[0].to_str().unwrap(), copies[1].to_str().unwrap(), "--all"]);
+        assert!(said.contains(&format!("synced {new} updated, 0 deleted ({new} commits, ")), "{said}");
+        for copy in &copies {
+            has_the_new_index(copy, revs);
+        }
+    }
+
+    git(&seed, &home, &["push", "-q", srv1.to_str().unwrap(), "main"]);
+    assert!(git(&srv2, &home, &["rev-list", "refs/heads/main"]).ends_with(&before), "the earlier commits have the same IDs");
+    bridge_ok(&home, &["verify", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+    for dir in [&srv1, &srv2] {
+        has_the_new_index(dir, &["main", "main~1", "main~2"]);
+    }
 }
 
 #[test]

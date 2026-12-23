@@ -74,14 +74,17 @@ bolt-bridge verify /srv/git/project-sha1.git /srv/git/project-sha256.git
 
 ### What if a SHA-1 user and a SHA-256 user need to reference the same commit in an issue or chat?
 
-Both servers maintain `git-bolt 5.0`'s hidden commit lookup index (`refs/bolt/index` v2). Both commits share the **exact same 52-character lowercase Crockford Base32 BLAKE3 ID** (`b3:...`), and anyone with `git-bolt` can resolve or fetch it from either server:
+Both servers maintain the commit lookup index of [`git-bolt`](https://github.com/servil-software-factory/git-bolt) 6 (`refs/bolt/index`). Both commits have the **exact same BLAKE3 digest** (`b3:` and 52 characters), and anyone with `git-bolt` can fetch the commit by it from either server:
 
 ```sh
-# Print the shared format-independent 256-bit BLAKE3 ID of any commit
+# Print the BLAKE3 digest of any commit: the same on both sides
 git bolt id HEAD
 
-# Fetch any commit directly by its shared BLAKE3 ID (even untagged!)
-git bolt index fetch origin <52-char-b3-id> --into refs/heads/review
+# Fetch any commit by its digest (even untagged!). This verifies it and prints its Git ID.
+git bolt index fetch origin <digest>
+
+# Make a branch of it
+git branch review <Git ID>
 ```
 
 ---
@@ -129,5 +132,5 @@ Because a 20-byte SHA-1 submodule gitlink (`160000`) is invalid in a native SHA-
 
 ## Important Operational Notes
 
-- **Commit & tag signatures & Git `extensions.compatObjectFormat` parity:** `bolt-bridge` follows Git's official `hash-function-transition.txt` / `extensions.compatObjectFormat` object conversion byte-for-byte — preserving `gpgsig`/`gpgsig-sha256` on commits, relocating/restoring foreign tag signatures in `gpgsig`/`gpgsig-sha256` on annotated tags, and converting embedded `mergetag` headers identically. Translated plain commits, signed commits, signed tags, and `mergetag` merges therefore produce the **exact same SHA-256 object IDs as stock Git's `extensions.compatObjectFormat = sha256`**, pass `git log --show-signature` without `malformed mergetag` warnings, and round-trip cleanly into Git `compatObjectFormat = sha1` repos without `error: bogus tag object`. Note that in a plain SHA-256 repo without `compatObjectFormat = sha1`, a `gpgsig` header cannot verify on its own; if you want native format-independent cryptographic verification across both sides, pair with [`git-bolt`](https://github.com/servil-software-factory/git-bolt) (`Bolt-Tree` / `Bolt-Commit` anchor tags and `bolt-links blake3-v3` headers translate across formats with identical 256-bit BLAKE3 H3 digests).
+- **Commit & tag signatures & Git `extensions.compatObjectFormat` parity:** `bolt-bridge` follows Git's official `hash-function-transition.txt` / `extensions.compatObjectFormat` object conversion byte-for-byte — preserving `gpgsig`/`gpgsig-sha256` on commits, relocating/restoring foreign tag signatures in `gpgsig`/`gpgsig-sha256` on annotated tags, and converting embedded `mergetag` headers identically. Translated plain commits, signed commits, signed tags, and `mergetag` merges therefore produce the **exact same SHA-256 object IDs as stock Git's `extensions.compatObjectFormat = sha256`**, pass `git log --show-signature` without `malformed mergetag` warnings, and round-trip cleanly into Git `compatObjectFormat = sha1` repos without `error: bogus tag object`. Note that in a plain SHA-256 repo without `compatObjectFormat = sha1`, a `gpgsig` header cannot verify on its own; if you want native format-independent cryptographic verification across both sides, use [`git-bolt`](https://github.com/servil-software-factory/git-bolt): the BLAKE3 digests in its tags and stamps are the same on both sides.
 - **Backup & crash recovery:** All local reverse shards (`bolt-rev/`, `bolt-obj-b3/`) are BLAKE3-checksummed, written atomically via temp+rename **before** the single atomic ref + `refs/bolt/index` transaction commits. If a local shard is ever damaged on disk, `bolt-bridge` fails closed with exit code `3` rather than trusting corrupt state; re-running `bolt-bridge migrate --all` rebuilds clean stores deterministically without ever deleting shards up front.

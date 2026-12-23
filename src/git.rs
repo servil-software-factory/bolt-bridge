@@ -2,8 +2,8 @@
 //! bounded-stderr streaming plumbing, and filesystem guards.
 
 use crate::error::BridgeError;
-use git_bolt::canonical::sanitize_for_tty;
 use git_bolt::git::{GitOid, ObjectFormat};
+use git_bolt::text::sanitize_for_tty;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};

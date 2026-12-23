@@ -63,7 +63,7 @@ CONTROLS = [
     (
         "verify_parity_catches_tampered_annotated_tag",
         "src/bridge.rs",
-        "            let meta_h = to_crockford_32(&ctx.hash_file(&meta));",
+        "            let meta_h = Digest::new(hash_file(&meta));",
         '            let meta_h = "bypassed";',
         ("tags_and_submodules", "corrupt_reverse_store_and_verify_divergence_including_non_commit_refs_fail_closed"),
     ),
@@ -72,13 +72,13 @@ CONTROLS = [
         "src/translate.rs",
         '        if k == "bolt-links" {',
         '        if false && k == "bolt-links" {',
-        ("bridge", "git_bolt_v5_stamped_commits_and_gbix_v2_index_interoperate_across_sha1_and_sha256"),
+        ("bridge", "stamps_and_the_index_of_git_bolt_work_on_both_sides"),
     ),
     (
         "submodule_fails_closed_in_live_push",
         "src/bridge.rs",
         "            } else if ftype == 0o160000 {\n                return Err(fail_submodule(&se.name, se.oid));",
-        "            } else if ftype == 0o160000 {\n                let fake = GitOid::from_bytes(&vec![0u8; self.pair.dst.fmt().oid_len()], self.pair.dst.fmt()).unwrap();\n                dst_entries.push((0o100644, se.name.clone(), fake));\n                canon_entries.push(mk_canon_entry(b\"100644\", se.name, CanonicalTreeTargetOid::Blob([0u8; 32]))?);",
+        "            } else if ftype == 0o160000 {\n                let fake = GitOid::from_bytes(&vec![0u8; self.pair.dst.fmt().oid_len()], self.pair.dst.fmt()).unwrap();\n                dst_entries.push((0o100644, se.name.clone(), fake));\n                targets.push(Target::File([0; 32]));",
         ("tags_and_submodules", "submodule_gitlink_fails_closed_in_both_migrate_and_live_push"),
     ),
     (
@@ -119,8 +119,8 @@ CONTROLS = [
     (
         "index_lookup_cross_verified_against_bolt_rev",
         "src/bridge.rs",
-        "        if !peer_h3_ok {",
-        "        if false && !peer_h3_ok {",
+        "        if of_peer != digest {",
+        "        if false && of_peer != digest {",
         ("audit_regressions", "rejects_poisoned_refs_bolt_index_via_bolt_rev_cross_check"),
     ),
     (
@@ -136,6 +136,34 @@ CONTROLS = [
         "                (None, Some(_)) | (Some(_), None) => {",
         "                (Some(_), None) => None,\n                (None, Some(_)) => {",
         ("audit_regressions", "rejects_forged_client_old_oid_and_some_none_cas_bypass"),
+    ),
+    (
+        "store_with_the_digests_of_git_bolt_5_counts_for_nothing",
+        "src/store.rs",
+        "    raw.starts_with(REV_MAGIC) && raw.get(4) == Some(&1)",
+        "    false && raw.starts_with(REV_MAGIC) && raw.get(4) == Some(&1)",
+        ("bridge", "a_pair_from_the_time_of_git_bolt_5_goes_on"),
+    ),
+    (
+        "index_with_the_digests_of_git_bolt_5_counts_for_nothing",
+        "src/store.rs",
+        'kind == "commit" && raw.ends_with(INDEX_MESSAGE.as_bytes()));',
+        'kind == "commit" && (true || raw.ends_with(INDEX_MESSAGE.as_bytes())));',
+        ("bridge", "a_pair_from_the_time_of_git_bolt_5_goes_on"),
+    ),
+    (
+        "upgrade_translates_only_what_is_new",
+        "src/bridge.rs",
+        "        if pair.src.resolve_direct_ref(INDEX_REF)?.is_some() && current_index(&pair.src)?.is_none() {",
+        "        if false && pair.src.resolve_direct_ref(INDEX_REF)?.is_some() && current_index(&pair.src)?.is_none() {",
+        ("bridge", "a_pair_from_the_time_of_git_bolt_5_goes_on"),
+    ),
+    (
+        "stamp_in_an_unknown_form_is_left_out",
+        "src/translate.rs",
+        'if toks.len() < 3 || !["b31", "blake3-v3"].contains(&toks[0]) || toks[1] != src_fmt.as_str() {',
+        'if toks.len() < 3 || toks[1] != src_fmt.as_str() {',
+        ("lib", "translate::tests::stamps_of_both_formats_are_translated"),
     ),
 ]
 

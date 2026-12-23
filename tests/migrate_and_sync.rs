@@ -108,16 +108,9 @@ fn migrate_handles_gpgsig_dedup_and_ref_reachability_scoping() {
     // Compute the real canonical BLAKE3 digest of `tree` so the legacy `bolt-tree` header verifies cleanly under `git-bolt`,
     // while being stripped on SHA-256 translation so `ca` (plain) and `cb` (carrying legacy `bolt-tree`) collapse to ONE
     // SHA-256 commit — exercising PackWriter object-count patching (`written < expected`).
-    let ctx = git_bolt::canonical::ContextKeys::new();
-    let blob_b3 = ctx.hash_file(b"hello pack migrate\n");
-    let canon_tree = git_bolt::canonical::encode_canonical_tree_oid(&[git_bolt::canonical::CanonicalTreeEntryOid {
-        mode: b"100644".to_vec(),
-        mode_val: 0o100644,
-        name: b"hello.txt".to_vec(),
-        target: git_bolt::canonical::CanonicalTreeTargetOid::Blob(blob_b3),
-    }])
-    .unwrap();
-    let tree_b3_hex = git_bolt::hex::to_hex(&ctx.hash_dir(&canon_tree));
+    let file = git_bolt::canonical::Target::File(git_bolt::canonical::hash_file(b"hello pack migrate\n"));
+    let canon_tree = git_bolt::canonical::canonical_tree(&[(b"100644", b"hello.txt", file)]).unwrap();
+    let tree_b3_hex = git_bolt::hex::to_hex(&git_bolt::canonical::hash_directory(&canon_tree));
     let raw_a = format!("tree {tree}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\n\nsame commit\n");
     let raw_b =
         format!("tree {tree}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\nbolt-tree blake3 {tree} {tree_b3_hex}\n\nsame commit\n");

@@ -10,7 +10,7 @@ sys.tracebacklimit = 0
 if len(sys.argv) != 7:
     sys.exit(__doc__)
 tag, source, out = sys.argv[1:4]
-if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(\+(b3-[0-9a-hjkmnp-tv-z]{51}[0g]|blake3-[0-9a-f]{64}))?", tag):
+if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(\+(b3-[0-9a-hjkmnp-tv-z]{51}[01gh]|blake3-[0-9a-f]{64}))?", tag):
     sys.exit(f"tag {tag!r} is outside the release tag grammar")
 values = {"TAG": tag}
 for (key, target), directory in zip(TARGETS, sys.argv[4:]):

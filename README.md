@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/servil-software-factory/bolt-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/servil-software-factory/bolt-bridge/actions/workflows/ci.yml)
 
-**`bolt-bridge`** is a fast, linearizable, server-side **bidirectional SHA-1 ↔ SHA-256 Git bridge and migration tool** verified by canonical 256-bit BLAKE3 ([`git-bolt 5.0`](https://github.com/servil-software-factory/git-bolt)).
+**`bolt-bridge`** is a fast, linearizable, server-side **bidirectional SHA-1 ↔ SHA-256 Git bridge and migration tool** verified by canonical 256-bit BLAKE3 ([`git-bolt` 6](https://github.com/servil-software-factory/git-bolt)).
 
 ---
 
@@ -19,20 +19,20 @@ Git has supported native SHA-256 repositories (`git init --object-format=sha256`
 - **Zero client software required:** Stock SHA-1 Git users keep running ordinary `git clone`, `git fetch`, and `git push`. Early-adopter SHA-256 users clone the native SHA-256 endpoint and push/pull natively. Neither side needs to install `bolt-bridge` or `git-bolt`.
 - **Incremental, reversible adoption:** Start with a read-only shadow SHA-256 mirror today (zero disruption to existing users). Let opt-in developers and CI move to SHA-256 next. Flip SHA-256 to primary when you are ready, keeping the SHA-1 endpoint alive for stragglers until the last one migrates.
 - **No split-brain:** Both servers share one exclusive lock and validate compare-and-swap (CAS) preconditions across all refs in a push before applying every peer ref update inside **one atomic `git update-ref --stdin` transaction**. If a SHA-1 user and a SHA-256 user push to `main` at the exact same millisecond, exactly one wins and the loser gets a normal non-fast-forward rejection.
-- **Cryptographically verified on every single commit:** Every bridged tree and commit is checked to produce the **exact same canonical 256-bit BLAKE3 ID** (`git-bolt 5.0` H3, 52-character lowercase Crockford Base32) on both sides before any ref advances.
-- **Shared cross-format commit lookup (`refs/bolt/index` v2):** Both endpoints maintain `git-bolt 5.0`'s hidden commit lookup index, so `git bolt index lookup <b3-id>` and `git bolt index fetch` resolve the exact same commit across both the SHA-1 and SHA-256 repositories using one hash.
+- **Cryptographically verified on every single commit:** Every bridged tree and commit is checked to produce the **exact same 256-bit BLAKE3 digest** (`b3:` and 52 characters, as `git bolt id` prints it) on both sides before any ref advances.
+- **Shared cross-format commit lookup (`refs/bolt/index`):** Both endpoints maintain the commit lookup index of `git-bolt` 6, so `git bolt index lookup <b3-id>` and `git bolt index fetch` resolve the exact same commit across both the SHA-1 and SHA-256 repositories using one hash.
 
 ```text
   Plain SHA-1 Git client                         Native SHA-256 Git client
-  (or git-bolt 5.0 client)                       (or git-bolt 5.0 client)
+  (or git-bolt 6 client)                         (or git-bolt 6 client)
             │                                               │
             │ git push / git fetch                          │ git push / git fetch
             ▼                                               ▼
   ┌─────────────────────────┐                    ┌─────────────────────────┐
   │    repo-sha1.git        │  pre-receive hook  │    repo-sha256.git      │
   │  (object-format=sha1)   │◄══════════════════►│ (object-format=sha256)  │
-  │   + refs/bolt/index v2  │  bolt-bridge CAS   │   + refs/bolt/index v2  │
-  └─────────────────────────┘  + BLAKE3 H3 check └─────────────────────────┘
+  │   + refs/bolt/index     │  bolt-bridge CAS   │   + refs/bolt/index     │
+  └─────────────────────────┘  + BLAKE3 check    └─────────────────────────┘
 ```
 
 ---
@@ -41,7 +41,7 @@ Git has supported native SHA-256 repositories (`git init --object-format=sha256`
 
 **[Live Fleet Dashboard → `servil-software-factory.github.io/bolt-bridge`](https://servil-software-factory.github.io/bolt-bridge/)**
 
-We run [`tools/mirror_ci.py`](tools/mirror_ci.py) (driving standard `bolt-bridge migrate`, `sync`, and `verify`) continuously on GitHub Actions to bridge real, high-traffic open-source repositories from upstream SHA-1 into native SHA-256 — verifying 100% canonical BLAKE3 parity, `git-bolt 5.0` commit lookup index fetch, and a live simultaneous SHA-1 vs. SHA-256 push + CAS race canary on every run:
+We run [`tools/mirror_ci.py`](tools/mirror_ci.py) (driving standard `bolt-bridge migrate`, `sync`, and `verify`) continuously on GitHub Actions to bridge real, high-traffic open-source repositories from upstream SHA-1 into native SHA-256 — verifying 100% canonical BLAKE3 parity, `git bolt index fetch`, and a live simultaneous SHA-1 vs. SHA-256 push + CAS race canary on every run:
 
 | Upstream Project | Live Mirror Repository | Live Dashboard | Scale |
 |---|---|---|---|
@@ -99,7 +99,7 @@ See [`MIGRATION-GUIDE.md`](MIGRATION-GUIDE.md) for the complete phased team migr
 
 ## Honest Boundaries & Known Limitations
 
-- **Foreign commit & tag signatures (`gpgsig`, `gpgsig-sha256`, PGP/SSH tag signatures):** Git signs raw commit/tag payloads containing native SHA-1 or SHA-256 tree and parent OIDs. A SHA-1 signature cannot verify over SHA-256 OIDs (or vice versa), so `bolt-bridge` strips foreign signatures on the opposite side while preserving `mergetag`, `encoding`, `Bolt-Tree`/`Bolt-Commit` BLAKE3 anchor trailers, and translated `bolt-links blake3-v3` headers. End-to-end cryptographic identity across formats is preserved by canonical 256-bit BLAKE3 H3 digests (and `git-bolt` anchor tags).
+- **Foreign commit & tag signatures (`gpgsig`, `gpgsig-sha256`, PGP/SSH tag signatures):** Git signs raw commit/tag payloads containing native SHA-1 or SHA-256 tree and parent OIDs. A SHA-1 signature cannot verify over SHA-256 OIDs (or vice versa). `bolt-bridge` keeps foreign signatures just as Git's own conversion does, so that they come back byte for byte on the way back, but they cannot be verified on the opposite side. What can be verified on both sides is the BLAKE3 digest, which `git-bolt` leaves signatures out of: a tag that states it in its name or message is right for both.
 - **Submodule gitlinks (`160000`):** A 20-byte SHA-1 submodule OID is invalid in a native SHA-256 Git tree and has no format-independent canonical BLAKE3 identity without a separate submodule mapping protocol. `bolt-bridge` fails closed with exit code `1`, naming the exact submodule path and commit OID, so canonical 256-bit BLAKE3 verification is never weakened or bypassed.
 - **Same-host peering:** `hook pre-receive` requires both bare repositories to be reachable on the same host (or shared POSIX filesystem with advisory file locking) via the shared lockfile (default `<sha1-repo>/bolt-bridge.lock`). For mirroring an external SHA-1 forge (like GitHub) into native SHA-256, use `bolt-bridge sync` (or [`tools/mirror_ci.py`](tools/mirror_ci.py)).
 
@@ -108,7 +108,7 @@ See [`MIGRATION-GUIDE.md`](MIGRATION-GUIDE.md) for the complete phased team migr
 ## Documentation & Assurance
 
 - [`MIGRATION-GUIDE.md`](MIGRATION-GUIDE.md) — Phased SHA-1 → SHA-256 migration playbook for real engineering teams
-- [`SPEC.md`](SPEC.md) — Normative object translation, atomic CAS, reverse store (`BBRV`), and `refs/bolt/index` v2 specification
+- [`SPEC.md`](SPEC.md) — Normative object translation, atomic CAS, reverse store (`BBRV`), and `refs/bolt/index` specification
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Bare-metal benchmark methodology and raw measurements across `curl`, `neovim`, `cpython`, and `linux`
 - [`QUALITY.md`](QUALITY.md) — Testing, planted-fault controls, clean-`$HOME` smoke suite, and pre-registered audit records
 - [`SECURITY.md`](SECURITY.md) — Threat model, fail-closed invariants, and vulnerability reporting

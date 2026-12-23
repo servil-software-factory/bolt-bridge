@@ -241,12 +241,11 @@ def main() -> int:
         p = run([git_bolt_bin, "id", ref], cwd=sha256, env=env, check=False)
         if p.returncode == 0:
             b3_tip = p.stdout.strip().splitlines()[0].strip()
-            # Prove cross-format git-bolt 5.0 commit lookup index works on the live native SHA-256 repo!
+            # Prove cross-format git-bolt commit lookup index works on the live native SHA-256 repo!
             idx_td = Path(tempfile.mkdtemp(prefix="bolt-index-check-"))
             try:
                 run(["git", "init", "-q", "-b", "check", "--object-format=sha256"], idx_td, env)
-                run([git_bolt_bin, "index", "fetch", str(sha256), b3_tip, "--into", "refs/heads/fetched"], idx_td, env)
-                got = run(["git", "rev-parse", "refs/heads/fetched"], idx_td, env).stdout.strip()
+                got = run([git_bolt_bin, "index", "fetch", str(sha256), b3_tip], idx_td, env).stdout.strip()
                 if got != sha256_tip:
                     raise RuntimeError(f"git-bolt index fetch mismatch: got {got}, expected {sha256_tip}")
                 index_fetch_ok = True
@@ -286,7 +285,7 @@ def main() -> int:
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
 
-    b3_line = f"| Canonical 256-bit BLAKE3 (`git-bolt 5.0`) | `{b3_tip}` |\n" if b3_tip else ""
+    b3_line = f"| Canonical 256-bit BLAKE3 (`git-bolt` 6) | `{b3_tip}` |\n" if b3_tip else ""
     bundle_md = (
         f"\n## Native SHA-256 Git Bundle\n\n"
         f"- File: `{bundle_info['file']}` ({bundle_info['bytes'] / (1024*1024):.1f} MiB)\n"
@@ -330,7 +329,7 @@ a{{color:#2563eb;text-decoration:none}}a:hover{{text-decoration:underline}}
 <div class="card">
   <h1><code>bolt-bridge</code> Live SHA-1 ↔ SHA-256 Mirror: {esc(args.name)}</h1>
   <p><span class="badge">100% CANONICAL BLAKE3 PARITY VERIFIED</span> &nbsp; Updated <code>{esc(now)}</code></p>
-  {repo_link}<a href="https://github.com/servil-software-factory/bolt-bridge">bolt-bridge</a> · <a href="https://github.com/servil-software-factory/git-bolt">git-bolt 5.0</a> · <a href="metrics.json">metrics.json</a></p>
+  {repo_link}<a href="https://github.com/servil-software-factory/bolt-bridge">bolt-bridge</a> · <a href="https://github.com/servil-software-factory/git-bolt">git-bolt</a> · <a href="metrics.json">metrics.json</a></p>
   <table>
     <tr><th>Upstream Repository</th><td><code>{esc(pub_upstream)}</code> (branch <code>{esc(args.branch)}</code>)</td></tr>
     <tr><th>Total Commits Bridged</th><td><strong>{commit_count:,}</strong> (+{new_commits} this run via <code>{esc(mode)}</code> in {sync_s:.2f}s)</td></tr>

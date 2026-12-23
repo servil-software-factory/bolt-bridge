@@ -27,7 +27,7 @@ meta=${version#*+}
 if [ "$meta" = "$version" ]; then
 	meta=""
 fi
-if [ -n "$parent" ] && printf '%s' "$meta" | grep -Eq '^b3-[0-9a-hjkmnp-tv-z]{51}[0g]$'; then
+if [ -n "$parent" ] && printf '%s' "$meta" | grep -Eq '^b3-[0-9a-hjkmnp-tv-z]{51}[1h]$'; then
 	if command -v git-bolt >/dev/null 2>&1 || [ -n "${GIT_BOLT_BIN:-}" ]; then
 		want=$(python3 "$stage/checkout/tools/gen-ver.py" --check 2>&1) || {
 			echo "crates-release: $want" >&2

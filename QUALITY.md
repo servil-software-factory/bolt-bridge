@@ -2,12 +2,12 @@
 
 Every landing in `bolt-bridge` passes the full local and CI verification gate (`python3 tools/land.py`):
 
-1. **Memory safety & minimal dependency surface:** `#![forbid(unsafe_code)]`, pure-Rust `flate2` (`miniz_oxide`), `git-bolt 5.0`, `cargo-deny` policy checks (`deny.toml`), `rustfmt --check`, `clippy --all-targets -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`.
+1. **Memory safety & minimal dependency surface:** `#![forbid(unsafe_code)]`, pure-Rust `flate2` (`miniz_oxide`), `git-bolt` 6, `cargo-deny` policy checks (`deny.toml`), `rustfmt --check`, `clippy --all-targets -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps`.
 2. **End-to-end & adversarial test suite (`cargo nextest run --locked --no-fail-fast`):**
-   - Bidirectional plain stock Git clients + `git-bolt 5.0` clients (`bolt-links` cross-format translation & commit lookup index v2 interoperability)
+   - Bidirectional plain stock Git clients + `git-bolt` 6 clients (`bolt-links` cross-format translation & commit lookup index interoperability), and pairs of repositories from the time of `git-bolt` 5
    - Simultaneous SHA-1 vs. SHA-256 push races (single-winner CAS, zero split-brain)
    - Multi-ref atomic push staging (conflicting second ref leaves first ref untouched on peer)
-   - Lightweight, annotated, nested tag-of-tag, and foreign-signed tag bridging (stripping invalid foreign signatures while preserving `Bolt-Tree`/`Bolt-Commit` trailers)
+   - Lightweight, annotated, nested tag-of-tag, and signed tag bridging (byte for byte as Git's own conversion, there and back)
    - Submodule gitlink fail-closed refusal in both `migrate` and live pushes
    - Unified Packfile v2 `migrate` `gpgsig`-dedup header-patching, `--ref` reachability scoping, crash-only pack staging, and `git fsck --full --strict`
    - Corrupt reverse shard BLAKE3 checksum detection (exit `3`), independent uncached `verify` ref/tag/tree divergence detection (exit `2`), `init-pair` foreign-hook refusal without `--force`, `post-receive` crash resilience, and `sync --all --prune`
