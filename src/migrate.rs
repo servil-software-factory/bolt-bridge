@@ -5,15 +5,15 @@
 
 use crate::bridge::{BridgeStats, CanonicalVerifier, check_sync_fast_forward};
 use crate::error::BridgeError;
-use crate::git::{BatchReader, RefTxOp, RepoPair, hash_git_object};
-use crate::store::{build_index_commit, current_index, save_digest_entries};
+use crate::git::{BatchReader, RefTxOp, RepoPair, hash_git_object, sync_dir};
+use crate::store::{ObjKind, build_index_commit, current_index, save_digest_entries};
 use crate::translate::{
-    MAX_TAG_DEPTH, ParsedTag, TreeMode, VerifiedCommit, encode_raw_tree, extract_mergetag_targets, fail_submodule, hash_tree, iter_raw_tree, parse_commit_raw,
-    parse_raw_tree, parse_tag_raw, peel_tag_to_commit, rewrite_commit_bytes, rewrite_tag_bytes,
+    MAX_TAG_DEPTH, MAX_TREE_DEPTH, ParsedTag, TreeMode, VerifiedCommit, encode_raw_tree, extract_mergetag_targets, fail_submodule, hash_tree, iter_raw_tree,
+    parse_commit_raw, parse_raw_tree, parse_tag_raw, peel_tag_to_commit, rewrite_commit_bytes, rewrite_tag_bytes,
 };
 use flate2::{Compression, write::ZlibEncoder};
 use git_bolt::canonical::{Target, hash_file};
-use git_bolt::digest::B3Digest;
+use git_bolt::digest::{B3Digest, Digest};
 use git_bolt::git::{GitOid, ObjectFormat};
 use git_bolt::index::{INDEX_REF, IndexRow};
 use rayon::prelude::*;
@@ -21,6 +21,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -124,10 +125,12 @@ impl PackWriter {
             let mut h1 = Sha1::new();
             let mut h2 = Sha256::new();
             loop {
-                let n = f.read(&mut buf).map_err(|e| BridgeError::general(e.to_string()))?;
-                if n == 0 {
-                    break;
-                }
+                let n = match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(BridgeError::general(e.to_string())),
+                };
                 match self.fmt {
                     ObjectFormat::Sha1 => h1.update(&buf[..n]),
                     ObjectFormat::Sha256 => h2.update(&buf[..n]),
@@ -388,18 +391,28 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
     }
 
     // Phase 2: Low-RAM O(V + E) Kahn wave-parallel bottom-up tree translation.
+    // Record one representative parent edge `(parent_idx, entry_name)` per child subtree so any
+    // nested `160000` submodule error reports its full repository-relative path.
     let tree_idx: FxHashMap<GitOid, usize> = tree_oids.iter().enumerate().map(|(i, &o)| (o, i)).collect();
     let mut tree_indeg = vec![0u32; tree_oids.len()];
     let mut tree_parents: Vec<Vec<usize>> = vec![Vec::new(); tree_oids.len()];
+    let mut parent_link: Vec<Option<(usize, Vec<u8>)>> = vec![None; tree_oids.len()];
+    let mut found_gitlink: Option<(usize, Vec<u8>, GitOid)> = None;
     for (i, raw) in raw_trees.iter().enumerate() {
         let mut seen_children: FxHashSet<usize> = FxHashSet::default();
         for entry in iter_raw_tree(raw, pair.src().fmt()) {
             let e = entry?;
             if e.mode.is_gitlink() {
-                return Err(fail_submodule(e.name, e.oid));
+                if found_gitlink.is_none() {
+                    found_gitlink = Some((i, e.name.to_vec(), e.oid));
+                }
+                continue;
             }
             if e.mode.is_dir() {
                 let &ci = tree_idx.get(&e.oid).ok_or_else(|| BridgeError::general("missing reachable child subtree"))?;
+                if parent_link[ci].is_none() {
+                    parent_link[ci] = Some((i, e.name.to_vec()));
+                }
                 if seen_children.insert(ci) {
                     tree_indeg[i] += 1;
                     tree_parents[ci].push(i);
@@ -407,20 +420,41 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
             }
         }
     }
+    if let Some((mut cur, leaf, oid)) = found_gitlink {
+        let mut parts: Vec<Vec<u8>> = vec![leaf];
+        let mut seen = FxHashSet::default();
+        while seen.insert(cur)
+            && let Some((parent, name)) = parent_link[cur].as_ref()
+        {
+            parts.push(name.clone());
+            cur = *parent;
+        }
+        parts.reverse();
+        let full_path = parts.join(&b'/');
+        return Err(fail_submodule(&full_path, oid));
+    }
+    drop(parent_link);
 
-    let mut tree_map: FxHashMap<GitOid, (GitOid, B3Digest)> = FxHashMap::with_capacity_and_hasher(tree_oids.len(), Default::default());
+    let mut tree_map: FxHashMap<GitOid, (GitOid, B3Digest, B3Digest)> = FxHashMap::with_capacity_and_hasher(tree_oids.len(), Default::default());
+    let mut dst_blob_b3: FxHashMap<GitOid, B3Digest> = blob_map.values().copied().collect();
+    let mut dst_tree_b3: FxHashMap<GitOid, B3Digest> = FxHashMap::with_capacity_and_hasher(tree_oids.len(), Default::default());
     let mut tree_wave: Vec<usize> = (0..tree_oids.len()).filter(|&i| tree_indeg[i] == 0).collect();
     let mut trees_done = 0usize;
+    let mut tree_depth = 0usize;
     while !tree_wave.is_empty() {
-        let process_tree = |&i: &usize| -> Result<(GitOid, GitOid, B3Digest, Vec<u8>), BridgeError> {
+        tree_depth += 1;
+        if tree_depth > MAX_TREE_DEPTH {
+            return Err(BridgeError::general(format!("tree nesting depth exceeds {MAX_TREE_DEPTH}")));
+        }
+        let process_tree = |&i: &usize| -> Result<(GitOid, GitOid, B3Digest, B3Digest, Vec<u8>), BridgeError> {
             let soid = tree_oids[i];
             let entries = parse_raw_tree(&raw_trees[i], pair.src().fmt())?;
             let mut dst_entries: Vec<(TreeMode, &[u8], GitOid)> = Vec::with_capacity(entries.len());
             let mut targets = Vec::with_capacity(entries.len());
             for e in &entries {
                 let (doid, target) = if e.mode.is_dir() {
-                    let &(d, b3) = tree_map.get(&e.oid).ok_or_else(|| BridgeError::general("missing child tree"))?;
-                    (d, Target::Directory(b3))
+                    let &(d, sb3, _) = tree_map.get(&e.oid).ok_or_else(|| BridgeError::general("missing child tree"))?;
+                    (d, Target::Directory(sb3))
                 } else {
                     let &(d, b3) = blob_map.get(&e.oid).ok_or_else(|| BridgeError::general("missing child blob"))?;
                     (d, Target::File(b3))
@@ -430,18 +464,35 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
             }
             let dst_raw = encode_raw_tree(&dst_entries);
             let doid = hash_git_object(pair.dst().fmt(), "tree", &dst_raw);
-            let b3 = hash_tree(&entries, &targets)?;
+            let src_b3 = hash_tree(&entries, &targets)?;
+            let dst_parsed = parse_raw_tree(&dst_raw, pair.dst().fmt())?;
+            let mut dst_targets = Vec::with_capacity(dst_parsed.len());
+            for de in &dst_parsed {
+                let target = if de.mode.is_dir() {
+                    let &db3 = dst_tree_b3.get(&de.oid).ok_or_else(|| BridgeError::general("missing dst child tree b3"))?;
+                    Target::Directory(db3)
+                } else {
+                    let &db3 = dst_blob_b3.get(&de.oid).ok_or_else(|| BridgeError::general("missing dst child blob b3"))?;
+                    Target::File(db3)
+                };
+                dst_targets.push(target);
+            }
+            let db3 = hash_tree(&dst_parsed, &dst_targets)?;
+            if src_b3 != db3 {
+                return Err(BridgeError::verification(format!("tree BLAKE3 mismatch on {}", soid.to_hex())));
+            }
             let enc = encode_pack_entry(OBJ_TREE, &dst_raw)?;
-            Ok((soid, doid, b3, enc))
+            Ok((soid, doid, src_b3, db3, enc))
         };
         let built: Vec<_> = if tree_wave.len() >= 16 {
             tree_wave.par_iter().map(process_tree).collect::<Result<Vec<_>, _>>()?
         } else {
             tree_wave.iter().map(process_tree).collect::<Result<Vec<_>, _>>()?
         };
-        for (soid, doid, b3, enc) in built {
+        for (soid, doid, src_b3, db3, enc) in built {
             writer.write_encoded(doid, &enc)?;
-            tree_map.insert(soid, (doid, b3));
+            tree_map.insert(soid, (doid, src_b3, db3));
+            dst_tree_b3.insert(doid, db3);
             stats.trees_translated += 1;
         }
         trees_done += tree_wave.len();
@@ -460,7 +511,10 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
     if trees_done != tree_oids.len() {
         return Err(BridgeError::general("cyclic subtree reference encountered during bulk sync"));
     }
+    dst_blob_b3.clear();
+    dst_tree_b3.clear();
     drop(raw_trees);
+    let tree_map_2: FxHashMap<GitOid, (GitOid, B3Digest)> = tree_map.iter().map(|(&s, &(d, sb3, _))| (s, (d, sb3))).collect();
 
     let mut tag_ctx = BulkTagCtx::new(pair, &raw_tags)?;
 
@@ -502,13 +556,14 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
     }
 
     let mut commit_map: FxHashMap<GitOid, (GitOid, B3Digest)> = FxHashMap::with_capacity_and_hasher(commit_oids.len(), Default::default());
+    let mut dst_commit_b3: FxHashMap<GitOid, B3Digest> = FxHashMap::with_capacity_and_hasher(commit_oids.len(), Default::default());
     let mut commit_wave: Vec<usize> = (0..commit_oids.len()).filter(|&i| commit_indeg[i] == 0).collect();
     let mut commits_done = 0usize;
     while !commit_wave.is_empty() {
         for &i in &commit_wave {
             for (target, kind) in &mergetag_deps[i] {
                 if kind == "tag" {
-                    tag_ctx.translate_tag(*target, 1, &commit_map, &tree_map, &blob_map, &mut writer, &mut stats)?;
+                    tag_ctx.translate_tag(*target, 1, &commit_map, &tree_map_2, &blob_map, &mut writer, &mut stats)?;
                 }
             }
         }
@@ -516,20 +571,20 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
             let soid = commit_oids[i];
             let parsed = &parsed_commits[i];
             let raw = &raw_commits[&soid];
-            let &(dst_tree, tb3) = tree_map.get(&parsed.tree).ok_or_else(|| BridgeError::general("missing translated commit tree"))?;
+            let &(dst_tree, src_tb3, dst_tb3) = tree_map.get(&parsed.tree).ok_or_else(|| BridgeError::general("missing translated commit tree"))?;
             let mut dst_parents = Vec::with_capacity(parsed.parents.len());
-            let mut parent_digests = Vec::with_capacity(parsed.parents.len());
+            let mut src_parent_digests = Vec::with_capacity(parsed.parents.len());
             for &p in &parsed.parents {
                 let &(dp, ph3) = commit_map.get(&p).ok_or_else(|| BridgeError::general("missing translated parent"))?;
                 dst_parents.push(dp);
-                parent_digests.push(ph3);
+                src_parent_digests.push(ph3);
             }
             let rewritten = rewrite_commit_bytes(parsed, dst_tree, &dst_parents, pair.src().fmt(), pair.dst().fmt(), |target, kind| match kind {
                 "commit" => {
                     commit_map.get(&target).map(|&(d, _)| d).ok_or_else(|| BridgeError::general(format!("missing mergetag target commit {}", target.to_hex())))
                 }
                 "tree" => {
-                    tree_map.get(&target).map(|&(d, _)| d).ok_or_else(|| BridgeError::general(format!("missing mergetag target tree {}", target.to_hex())))
+                    tree_map.get(&target).map(|&(d, _, _)| d).ok_or_else(|| BridgeError::general(format!("missing mergetag target tree {}", target.to_hex())))
                 }
                 "blob" => {
                     blob_map.get(&target).map(|&(d, _)| d).ok_or_else(|| BridgeError::general(format!("missing mergetag target blob {}", target.to_hex())))
@@ -541,8 +596,15 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
                     .ok_or_else(|| BridgeError::general(format!("missing mergetag target tag {}", target.to_hex()))),
                 other => Err(BridgeError::general(format!("unsupported mergetag target type {other:?}"))),
             })?;
+            let parsed_dst = parse_commit_raw(&rewritten, pair.dst().fmt())?;
+            let mut dst_parent_digests = Vec::with_capacity(parsed_dst.parents.len());
+            for &dp in &parsed_dst.parents {
+                let &ph3 =
+                    dst_commit_b3.get(&dp).ok_or_else(|| BridgeError::verification(format!("rewritten commit parent {} missing digest", dp.to_hex())))?;
+                dst_parent_digests.push(ph3);
+            }
             let doid = hash_git_object(pair.dst().fmt(), "commit", &rewritten);
-            let witness = VerifiedCommit::verify(soid, doid, tb3, tb3, &parent_digests, &parent_digests, raw, &rewritten)?;
+            let witness = VerifiedCommit::verify(soid, doid, src_tb3, dst_tb3, &src_parent_digests, &dst_parent_digests, raw, &rewritten)?;
             let enc = encode_pack_entry(OBJ_COMMIT, &rewritten)?;
             Ok((witness, enc))
         };
@@ -554,6 +616,7 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
         for (witness, enc) in built {
             writer.write_encoded(witness.dst(), &enc)?;
             commit_map.insert(witness.src(), (witness.dst(), witness.digest().bytes));
+            dst_commit_b3.insert(witness.dst(), witness.digest().bytes);
             stats.commits_translated += 1;
         }
         commits_done += commit_wave.len();
@@ -574,42 +637,48 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
     drop(parsed_commits);
     drop(mergetag_deps);
     drop(raw_commits);
+    drop(dst_commit_b3);
 
     // Phase 4: All remaining annotated tags via the same unified `BulkTagCtx::translate_tag`.
     let remaining_tags: Vec<GitOid> = tag_ctx.parsed_tags.keys().copied().collect();
     for soid in remaining_tags {
-        tag_ctx.translate_tag(soid, 1, &commit_map, &tree_map, &blob_map, &mut writer, &mut stats)?;
+        tag_ctx.translate_tag(soid, 1, &commit_map, &tree_map_2, &blob_map, &mut writer, &mut stats)?;
     }
     let tag_map = tag_ctx.tag_map;
     drop(tag_ctx.src_reader);
 
-    // Phase 5: Crash-only pack finalization, fsync & strict `git index-pack --strict` before atomic move.
+    // Phase 5: Crash-only pack finalization, fsync (pack + idx + directory) & strict `git index-pack --strict`.
     let (pack_tmp, pack_hex) = writer.finish()?;
     let idx_tmp = stage_dir.join("incoming.idx");
-    pair.dst().run(&["index-pack", "--strict", "-o", &idx_tmp.to_string_lossy(), &pack_tmp.to_string_lossy()], None)?;
-    if let Ok(f) = File::open(&idx_tmp) {
-        let _ = f.sync_all();
-    }
+    pair.dst().run_os(&[OsStr::new("index-pack"), OsStr::new("--strict"), OsStr::new("-o"), idx_tmp.as_os_str(), pack_tmp.as_os_str()], None)?;
+    sync_staged_idx(&idx_tmp)?;
     let final_pack = pack_dir.join(format!("pack-{pack_hex}.pack"));
     let final_idx = pack_dir.join(format!("pack-{pack_hex}.idx"));
-    fs::rename(&pack_tmp, &final_pack).map_err(|e| BridgeError::general(format!("publish pack: {e}")))?;
-    fs::rename(&idx_tmp, &final_idx).map_err(|e| BridgeError::general(format!("publish idx: {e}")))?;
+    let mut published_guard = PublishedPackGuard::new(final_pack.clone(), final_idx.clone());
+    if !final_pack.exists() {
+        fs::rename(&pack_tmp, &final_pack).map_err(|e| BridgeError::general(format!("publish pack: {e}")))?;
+        published_guard.mark_pack_created();
+    }
+    if !final_idx.exists() {
+        fs::rename(&idx_tmp, &final_idx).map_err(|e| BridgeError::general(format!("publish idx: {e}")))?;
+        published_guard.mark_idx_created();
+    }
+    sync_dir(&pack_dir)?;
 
-    // Phase 6: Independent uncached read-back verification of every destination tip (commits, tags, trees, blobs)!
+    // Phase 6: Independent uncached read-back verification of every destination tip (commits, tags, trees, blobs),
+    // cross-checked against our Phase 2/3 engine digests before persisting anything to `bolt-b3/` or `refs/bolt/index`!
     let mut dst_tx_ops: Vec<RefTxOp> = Vec::with_capacity(targets.len() + 1);
-    let mut src_git = git_bolt::git::GitRepo::open(Some(pair.src().dir()))?;
-    let mut dst_git = git_bolt::git::GitRepo::open(Some(pair.dst().dir()))?;
-    let mut src_ver = CanonicalVerifier::new(pair.src(), &mut src_git)?;
-    let mut dst_ver = CanonicalVerifier::new(pair.dst(), &mut dst_git)?;
+    let mut src_ver = CanonicalVerifier::new(pair.src())?;
+    let mut dst_ver = CanonicalVerifier::new(pair.dst())?;
     for (refname, &src_oid) in targets {
-        let dst_oid = if let Some(&(d, _)) = commit_map.get(&src_oid) {
-            d
+        let (dst_oid, expected_engine_digest) = if let Some(&(d, b3)) = commit_map.get(&src_oid) {
+            (d, Some(format!("commit:{}", Digest::new(b3))))
         } else if let Some(&(d, _)) = tag_map.get(&src_oid) {
-            d
-        } else if let Some(&(d, _)) = tree_map.get(&src_oid) {
-            d
-        } else if let Some(&(d, _)) = blob_map.get(&src_oid) {
-            d
+            (d, None)
+        } else if let Some(&(d, b3, _)) = tree_map.get(&src_oid) {
+            (d, Some(format!("tree:{}", Digest::new(b3))))
+        } else if let Some(&(d, b3)) = blob_map.get(&src_oid) {
+            (d, Some(format!("blob:{}", Digest::new(b3))))
         } else {
             return Err(BridgeError::general(format!("missing translated target for {refname}")));
         };
@@ -617,6 +686,11 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
         let d_dst = dst_ver.digest(dst_oid, 0)?;
         if d_src != d_dst {
             return Err(BridgeError::verification(format!("independent destination parity mismatch on {refname}: {d_src} != {d_dst}")));
+        }
+        if let Some(eng) = expected_engine_digest
+            && d_src != eng
+        {
+            return Err(BridgeError::verification(format!("engine digest mismatch against independent verifier on {refname}: {eng} != {d_src}")));
         }
         let cur_dst = pair.dst().resolve_direct_ref(refname)?;
         if let Some(cd) = cur_dst {
@@ -629,20 +703,20 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
         stats.refs_updated += 1;
     }
 
-    // Persist unified `bolt-b3/` digest stores on both sides.
-    let mut src_b3: Vec<(GitOid, B3Digest)> = Vec::with_capacity(commit_map.len() + blob_map.len() + tree_map.len());
-    let mut dst_b3: Vec<(GitOid, B3Digest)> = Vec::with_capacity(commit_map.len() + blob_map.len() + tree_map.len());
+    // Persist unified `bolt-b3/` digest stores on both sides (typed with `ObjKind`).
+    let mut src_b3: Vec<(GitOid, ObjKind, B3Digest)> = Vec::with_capacity(commit_map.len() + blob_map.len() + tree_map.len());
+    let mut dst_b3: Vec<(GitOid, ObjKind, B3Digest)> = Vec::with_capacity(commit_map.len() + blob_map.len() + tree_map.len());
     for (&s, &(d, h)) in &commit_map {
-        src_b3.push((s, h));
-        dst_b3.push((d, h));
+        src_b3.push((s, ObjKind::Commit, h));
+        dst_b3.push((d, ObjKind::Commit, h));
     }
     for (&s, &(d, b3)) in &blob_map {
-        src_b3.push((s, b3));
-        dst_b3.push((d, b3));
+        src_b3.push((s, ObjKind::Blob, b3));
+        dst_b3.push((d, ObjKind::Blob, b3));
     }
-    for (&s, &(d, b3)) in &tree_map {
-        src_b3.push((s, b3));
-        dst_b3.push((d, b3));
+    for (&s, &(d, b3, _)) in &tree_map {
+        src_b3.push((s, ObjKind::Tree, b3));
+        dst_b3.push((d, ObjKind::Tree, b3));
     }
     save_digest_entries(pair.src(), &src_b3)?;
     save_digest_entries(pair.dst(), &dst_b3)?;
@@ -665,16 +739,84 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
     }
     drop(src_ver);
     drop(dst_ver);
-    drop(src_git);
-    drop(dst_git);
     pair.dst().update_refs_atomic(&dst_tx_ops)?;
+    published_guard.commit();
 
-    // Delta-repack the fresh destination pack with bounded memory so cold mirrors stay compact.
-    if stats.blobs_translated + stats.trees_translated + stats.commits_translated > 0 {
-        pair.dst().run(&["repack", "-a", "-d", "-f", "--window-memory=512m", "--threads=2", "-q"], None)?;
+    // Best-effort post-commit delta repack (`-A` keeps unreachable mergetag-only tag targets intact):
+    // refs are already committed atomically, so repack failures warn without misreporting sync failure.
+    if stats.blobs_translated + stats.trees_translated + stats.commits_translated > 0
+        && let Err(e) = pair.dst().run(&["repack", "-A", "-d", "-f", "--window-memory=512m", "--threads=2", "-q"], None)
+    {
+        eprintln!("bolt-bridge: warning: sync committed cleanly, but optional delta repack failed: {e}");
     }
 
     Ok(stats)
+}
+
+/// Fsync a Git-created `0444` pack index file cleanly on both Unix (`fsync` works on read-only fds)
+/// and Windows (`FlushFileBuffers` requires write access, so clear/restore readonly around sync).
+fn sync_staged_idx(path: &std::path::Path) -> Result<(), BridgeError> {
+    #[cfg(unix)]
+    {
+        File::open(path).and_then(|f| f.sync_all()).map_err(|e| BridgeError::general(format!("sync staged pack index {}: {e}", path.display())))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::metadata(path).map_err(|e| BridgeError::general(format!("stat staged pack index {}: {e}", path.display())))?;
+        let orig_perms = meta.permissions();
+        let was_ro = orig_perms.readonly();
+        if was_ro {
+            let mut rw = orig_perms.clone();
+            rw.set_readonly(false);
+            fs::set_permissions(path, rw).map_err(|e| BridgeError::general(format!("chmod rw {}: {e}", path.display())))?;
+        }
+        let res = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| BridgeError::general(format!("sync staged pack index {}: {e}", path.display())));
+        if was_ro {
+            let _ = fs::set_permissions(path, orig_perms);
+        }
+        res
+    }
+}
+
+struct PublishedPackGuard {
+    pack: PathBuf,
+    idx: PathBuf,
+    created_pack: bool,
+    created_idx: bool,
+    committed: bool,
+}
+
+impl PublishedPackGuard {
+    fn new(pack: PathBuf, idx: PathBuf) -> Self {
+        Self { pack, idx, created_pack: false, created_idx: false, committed: false }
+    }
+    fn mark_pack_created(&mut self) {
+        self.created_pack = true;
+    }
+    fn mark_idx_created(&mut self) {
+        self.created_idx = true;
+    }
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PublishedPackGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            if self.created_idx {
+                let _ = fs::remove_file(&self.idx);
+            }
+            if self.created_pack {
+                let _ = fs::remove_file(&self.pack);
+            }
+        }
+    }
 }
 
 struct ChildGuard(std::process::Child);

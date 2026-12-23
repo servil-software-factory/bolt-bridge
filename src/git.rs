@@ -9,6 +9,7 @@ use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -41,10 +42,36 @@ pub(crate) fn strip_windows_verbatim_prefix(s: &str) -> Cow<'_, str> {
 }
 
 /// True if `refname` lies inside a reserved namespace (`refs/bolt/` or `refs/replace/`,
-/// compared ASCII case-insensitively for macOS/Windows case-insensitive filesystems).
+/// compared ASCII case-insensitively and stripping trailing `.`/space aliases on Windows/HFS+).
 pub fn is_reserved_bridge_ref(refname: &str) -> bool {
-    let lower = refname.to_ascii_lowercase();
-    lower == "refs/bolt" || lower.starts_with("refs/bolt/") || lower == "refs/replace" || lower.starts_with("refs/replace/")
+    let mut parts = refname.split('/');
+    let Some(first) = parts.next() else { return false };
+    let Some(second) = parts.next() else { return false };
+    let norm = |s: &str| s.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    let f = norm(first);
+    let s = norm(second);
+    let s_ascii: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    f == "refs" && matches!(s.as_str(), "bolt" | "replace") || (f == "refs" && matches!(s_ascii.as_str(), "bolt" | "replace"))
+}
+
+/// Resolution state of a Git ref name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RefState {
+    Absent,
+    Direct(GitOid),
+    Symbolic(String),
+}
+
+/// Sync parent directory metadata on Unix for power-loss durability after atomic renames.
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), BridgeError> {
+    #[cfg(unix)]
+    {
+        let f = File::open(dir).map_err(|e| BridgeError::general(format!("open dir {} for sync: {e}", dir.display())))?;
+        f.sync_all().map_err(|e| BridgeError::general(format!("sync dir {}: {e}", dir.display())))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 pub fn canonicalize_git_path(path: &Path) -> Result<PathBuf, BridgeError> {
@@ -93,10 +120,12 @@ pub fn write_loose_object(repo_dir: &Path, fmt: ObjectFormat, kind: &str, payloa
         return Ok(oid);
     }
     let hdr = format!("{kind} {}\0", payload.len());
-    let mut enc = ZlibEncoder::new(Vec::with_capacity(hdr.len() + (payload.len() / 2).max(64)), Compression::fast());
-    enc.write_all(hdr.as_bytes()).and_then(|()| enc.write_all(payload)).map_err(|e| BridgeError::general(format!("zlib compress {kind}: {e}")))?;
-    let compressed = enc.finish().map_err(|e| BridgeError::general(format!("zlib finish {kind}: {e}")))?;
-    atomic_write_with_mode(&obj_path, &compressed, false, true)?;
+    let enc = {
+        let mut enc = ZlibEncoder::new(Vec::with_capacity(hdr.len() + (payload.len() / 2).max(64)), Compression::fast());
+        enc.write_all(hdr.as_bytes()).and_then(|()| enc.write_all(payload)).map_err(|e| BridgeError::general(format!("zlib compress {kind}: {e}")))?;
+        enc.finish().map_err(|e| BridgeError::general(format!("zlib finish {kind}: {e}")))?
+    };
+    atomic_write_with_mode(&obj_path, &enc, false, true)?;
     Ok(oid)
 }
 
@@ -113,10 +142,22 @@ impl Repo {
     }
 
     pub fn init_bare(real_git: &Path, path: &Path, fmt: ObjectFormat, default_branch: &str) -> Result<Self, BridgeError> {
+        if path.exists() {
+            if !path.is_dir() {
+                return Err(BridgeError::general(format!("cannot initialize bare repo at non-directory {}", path.display())));
+            }
+            if fs::read_dir(path).map_err(|e| BridgeError::general(format!("read {}: {e}", path.display())))?.next().is_some() {
+                return Err(BridgeError::general(format!(
+                    "refusing to initialize bare repository in non-empty directory {} (pass an existing bare repository or a new/empty path)",
+                    path.display()
+                )));
+            }
+        }
         fs::create_dir_all(path).map_err(|e| BridgeError::general(format!("create {}: {e}", path.display())))?;
+        let abs_path = canonicalize_git_path(path)?;
         let out = build_git_cmd(real_git, None, false)
-            .args(["init", "--bare", "-q", "-b", default_branch, &format!("--object-format={}", fmt.as_str())])
-            .arg(path)
+            .args(["init", "--bare", "-q", "-b", default_branch, &format!("--object-format={}", fmt.as_str()), "--"])
+            .arg(&abs_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -124,9 +165,9 @@ impl Repo {
             .map_err(|e| BridgeError::general(format!("spawn git init: {e}")))?;
         if !out.status.success() {
             let err = sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim());
-            return Err(BridgeError::general(format!("git init --bare --object-format={} failed for {}: {err}", fmt.as_str(), path.display())));
+            return Err(BridgeError::general(format!("git init --bare --object-format={} failed for {}: {err}", fmt.as_str(), abs_path.display())));
         }
-        Self::open(real_git, path)
+        Self::open(real_git, &abs_path)
     }
 
     pub fn with_quarantine(&self) -> Self {
@@ -149,6 +190,10 @@ impl Repo {
         run_git_raw(&self.real_git, &self.dir, args, input, self.quarantined)
     }
 
+    pub fn run_os(&self, args: &[&OsStr], input: Option<&[u8]>) -> Result<Vec<u8>, BridgeError> {
+        run_git_raw_os(&self.real_git, &self.dir, args, input, self.quarantined).map_err(|(msg, _)| BridgeError::general(msg))
+    }
+
     pub fn reader(&self) -> Result<BatchReader, BridgeError> {
         BatchReader::spawn(self)
     }
@@ -157,11 +202,25 @@ impl Repo {
         write_loose_object(&self.dir, self.fmt, kind, payload)
     }
 
-    /// Return the short branch name pointed to by `HEAD` (e.g. `main` or `master`), if symbolic.
+    /// Return the full symbolic target of `HEAD` (e.g. `refs/heads/main`), if symbolic.
+    pub fn head_symref(&self) -> Option<String> {
+        let out = self.run(&["symbolic-ref", "HEAD"], None).ok()?;
+        let full = std::str::from_utf8(&out).ok()?.trim_end_matches(['\r', '\n']);
+        (!full.is_empty()).then(|| full.to_owned())
+    }
+
+    /// Return the branch name under `refs/heads/` pointed to by `HEAD`, unaffected by tag name collisions.
     pub fn head_branch(&self) -> Option<String> {
-        let out = self.run(&["symbolic-ref", "--short", "HEAD"], None).ok()?;
-        let s = String::from_utf8_lossy(&out).trim().to_owned();
-        (!s.is_empty()).then_some(s)
+        let full = self.head_symref()?;
+        let branch = full.strip_prefix("refs/heads/")?;
+        (!branch.is_empty()).then(|| branch.to_owned())
+    }
+
+    /// Read a local repository Git config value (ignoring global/system config), returning `None` if unset.
+    pub fn config_get(&self, key: &str) -> Option<String> {
+        let out = self.run(&["config", "--get", "--", key], None).ok()?;
+        let val = std::str::from_utf8(&out).ok()?.trim().to_owned();
+        (!val.is_empty()).then_some(val)
     }
 
     /// True if `ancestor` is an ancestor of `descendant` (or equal) in this repository.
@@ -202,16 +261,53 @@ impl Repo {
         Ok(())
     }
 
+    pub fn resolve_ref_state(&self, refname: &str) -> Result<RefState, BridgeError> {
+        let out = self.run(&["for-each-ref", "--format=%(symref)\t%(objectname)\t%(refname)", "--", refname], None)?;
+        let text = std::str::from_utf8(&out).map_err(|_| BridgeError::general("non-UTF-8 refname in repository"))?;
+        for line in text.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let sym = parts.next().unwrap_or("");
+            let oid_s = parts.next().unwrap_or("");
+            let name = parts.next().unwrap_or("");
+            if name != refname {
+                continue;
+            }
+            if !sym.is_empty() {
+                return Ok(RefState::Symbolic(sym.to_owned()));
+            }
+            if !oid_s.is_empty() {
+                return Ok(RefState::Direct(GitOid::from_hex(oid_s.trim(), self.fmt).map_err(BridgeError::general)?));
+            }
+        }
+        // Dangling symbolic refs are omitted by `for-each-ref`; probe explicitly via `symbolic-ref`.
+        if let Ok(sym_out) = self.run(&["symbolic-ref", "--", refname], None) {
+            let target = String::from_utf8_lossy(&sym_out).trim_end_matches(['\r', '\n']).to_owned();
+            if !target.is_empty() {
+                return Ok(RefState::Symbolic(target));
+            }
+        }
+        Ok(RefState::Absent)
+    }
+
     pub fn resolve_direct_ref(&self, refname: &str) -> Result<Option<GitOid>, BridgeError> {
-        Ok(self.list_refs(&[refname])?.remove(refname))
+        match self.resolve_ref_state(refname)? {
+            RefState::Direct(oid) => Ok(Some(oid)),
+            RefState::Absent => Ok(None),
+            RefState::Symbolic(target) => Err(BridgeError::general(format!(
+                "ref {:?} is a symbolic ref (-> {:?}); symbolic refs outside HEAD are unsupported",
+                sanitize_for_tty(refname),
+                sanitize_for_tty(&target)
+            ))),
+        }
     }
 
     pub fn list_refs(&self, prefixes: &[&str]) -> Result<BTreeMap<String, GitOid>, BridgeError> {
         let mut args = vec!["for-each-ref", "--format=%(symref)\t%(objectname)\t%(refname)", "--"];
         args.extend_from_slice(prefixes);
         let out = self.run(&args, None)?;
+        let text = std::str::from_utf8(&out).map_err(|_| BridgeError::general("non-UTF-8 refname in repository (unsupported)"))?;
         let mut refs = BTreeMap::new();
-        for line in String::from_utf8_lossy(&out).lines() {
+        for line in text.lines() {
             let mut parts = line.splitn(3, '\t');
             let sym = parts.next().unwrap_or("");
             let oid_s = parts.next().unwrap_or("");
@@ -224,6 +320,11 @@ impl Repo {
         Ok(refs)
     }
 
+    /// List all non-reserved direct refs in the repository (`refs/*` excluding `refs/bolt/*` and `refs/replace/*`).
+    pub fn list_bridged_refs(&self) -> Result<BTreeMap<String, GitOid>, BridgeError> {
+        Ok(self.list_refs(&["refs"])?.into_iter().filter(|(k, _)| !is_reserved_bridge_ref(k)).collect())
+    }
+
     pub fn update_refs_atomic(&self, ops: &[RefTxOp]) -> Result<(), BridgeError> {
         if ops.is_empty() {
             return Ok(());
@@ -232,6 +333,12 @@ impl Repo {
         let mut script = Vec::with_capacity(ops.len() * 160 + 32);
         script.extend_from_slice(b"start\0");
         for op in ops {
+            let refname = match op {
+                RefTxOp::Update { refname, .. } | RefTxOp::Delete { refname, .. } => refname.as_str(),
+            };
+            if !refname.starts_with("refs/") || refname.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                return Err(BridgeError::general(format!("invalid refname {:?} in ref transaction", sanitize_for_tty(refname))));
+            }
             match op {
                 RefTxOp::Update { refname, expected_old, new_oid } => {
                     if new_oid.format() != self.fmt || expected_old.is_some_and(|o| o.format() != self.fmt) {
@@ -262,7 +369,10 @@ impl Repo {
         run_git_raw_with_stderr(&self.real_git, &self.dir, &["update-ref", "--stdin", "--no-deref", "-z"], Some(&script), self.quarantined).map_err(
             |(msg, stderr)| {
                 if (stderr.contains("is at ") && stderr.contains("but expected"))
+                    || stderr.contains("reference is missing but expected")
+                    || stderr.contains("unable to resolve reference")
                     || stderr.contains("reference already exists")
+                    || stderr.contains("exists; cannot create")
                     || (stderr.contains("cannot lock ref") && stderr.contains("File exists"))
                 {
                     BridgeError::conflict(format!("atomic peer ref transaction conflicted: {stderr}"))
@@ -359,6 +469,11 @@ fn run_git_raw(real_git: &Path, repo: &Path, args: &[&str], input: Option<&[u8]>
 }
 
 fn run_git_raw_with_stderr(real_git: &Path, repo: &Path, args: &[&str], input: Option<&[u8]>, keep_quarantine: bool) -> Result<Vec<u8>, (String, String)> {
+    let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    run_git_raw_os(real_git, repo, &os_args, input, keep_quarantine)
+}
+
+fn run_git_raw_os(real_git: &Path, repo: &Path, args: &[&OsStr], input: Option<&[u8]>, keep_quarantine: bool) -> Result<Vec<u8>, (String, String)> {
     let mut cmd = build_git_cmd(real_git, Some(repo), keep_quarantine);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
@@ -423,10 +538,24 @@ fn atomic_write_with_mode(dest: &Path, bytes: &[u8], executable: bool, content_a
     let parent = dest.parent().ok_or_else(|| BridgeError::general(format!("missing parent dir for {}", dest.display())))?;
     refuse_symlink(parent)?;
     fs::create_dir_all(parent).map_err(|e| BridgeError::general(format!("create dir {}: {e}", parent.display())))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = dest.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp = parent.join(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
-    let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp).map_err(|e| BridgeError::general(format!("create temp {}: {e}", tmp.display())))?;
+    let prefix = if content_addressed { "tmp_obj_" } else { "." };
+    let (tmp, mut f) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!("{prefix}{fname}.tmp.{}.{seq}", std::process::id()));
+            match OpenOptions::new().create_new(true).write(true).open(&tmp) {
+                Ok(file) => {
+                    created = Some((tmp, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(BridgeError::general(format!("create temp {}: {e}", tmp.display()))),
+            }
+        }
+        created.ok_or_else(|| BridgeError::general(format!("could not allocate unique temp file in {}", parent.display())))?
+    };
     if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
         let _ = fs::remove_file(&tmp);
         return Err(BridgeError::general(format!("write temp {}: {e}", tmp.display())));
@@ -449,6 +578,7 @@ fn atomic_write_with_mode(dest: &Path, bytes: &[u8], executable: bool, content_a
         }
         return Err(BridgeError::general(format!("rename {} -> {}: {e}", tmp.display(), dest.display())));
     }
+    sync_dir(parent)?;
     Ok(())
 }
 

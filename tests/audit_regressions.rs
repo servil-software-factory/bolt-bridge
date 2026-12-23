@@ -314,3 +314,282 @@ fn rejects_nested_tags_exceeding_max_depth_deterministically_in_bulk_sync() {
     assert!(!out.status.success(), "17-deep tag chain must fail closed");
     assert!(String::from_utf8_lossy(&out.stderr).contains("nested annotated tag depth exceeds 16"));
 }
+
+#[test]
+fn pre_receive_enforces_receive_policies_before_mutating_peer() {
+    let td = TestDir::create("receive-policies");
+    let home = td.home();
+    let srv1 = td.path().join("srv1.git");
+    let srv2 = td.path().join("srv2.git");
+    let seed = td.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    git(&seed, &home, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    fs::write(seed.join("a.txt"), "v1\n").unwrap();
+    git(&seed, &home, &["add", "a.txt"]);
+    git(&seed, &home, &["commit", "-q", "-m", "c1"]);
+    git(&seed, &home, &["branch", "side"]);
+
+    fs::create_dir_all(&srv1).unwrap();
+    git(&srv1, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&seed, &home, &["push", "-q", srv1.to_str().unwrap(), "main", "side"]);
+    bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+
+    let c1 = td.path().join("c1");
+    git(td.path(), &home, &["clone", "-q", srv1.to_str().unwrap(), c1.to_str().unwrap()]);
+
+    // 1. Default `receive.denyDeleteCurrent`: deleting `main` MUST be rejected BEFORE deleting `main` on srv2!
+    let del_main = git_raw_in(&c1, &home, &["push", "origin", ":refs/heads/main"], None);
+    assert!(!del_main.status.success(), "deleting current HEAD branch must fail");
+    assert!(git_raw_in(&srv2, &home, &["show-ref", "--verify", "--quiet", "refs/heads/main"], None).status.success(), "peer HEAD branch must remain intact!");
+    bridge_ok(&home, &["verify", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+
+    // 2. `receive.denyDeletes = true` on srv1: deleting `side` MUST fail BEFORE touching srv2!
+    git(&srv1, &home, &["config", "receive.denyDeletes", "true"]);
+    let del_side = git_raw_in(&c1, &home, &["push", "origin", ":refs/heads/side"], None);
+    assert!(!del_side.status.success(), "receive.denyDeletes must reject branch delete");
+    assert!(git_raw_in(&srv2, &home, &["show-ref", "--verify", "--quiet", "refs/heads/side"], None).status.success(), "peer branch must remain intact!");
+    bridge_ok(&home, &["verify", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+}
+
+#[test]
+fn pending_journal_blocks_opposite_side_concurrent_delete_without_split_brain() {
+    let td = TestDir::create("pending-journal-cas");
+    let home = td.home();
+    let srv1 = td.path().join("srv1.git");
+    let srv2 = td.path().join("srv2.git");
+    let seed = td.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    git(&seed, &home, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    fs::write(seed.join("a.txt"), "v1\n").unwrap();
+    git(&seed, &home, &["add", "a.txt"]);
+    git(&seed, &home, &["commit", "-q", "-m", "c1"]);
+
+    fs::create_dir_all(&srv1).unwrap();
+    git(&srv1, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&seed, &home, &["push", "-q", srv1.to_str().unwrap(), "main"]);
+    bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+
+    // Simulate Push 1 on srv1 creating `refs/heads/feat`: pre-receive commits `feat` on srv2 and records
+    // `sha1` pending entry, BEFORE srv1 updates `refs/heads/feat`!
+    let c1_oid = git(&srv1, &home, &["rev-parse", "refs/heads/main"]).trim().to_owned();
+    let zero1 = "0".repeat(40);
+    let real_git = resolve_real_git().unwrap();
+    bolt_bridge::pre_receive(&real_git, &srv1, &srv2, &format!("{zero1} {c1_oid} refs/heads/feat\n")).unwrap();
+    let d1_oid = git(&srv2, &home, &["rev-parse", "refs/heads/feat"]).trim().to_owned();
+
+    // Now an OPPOSITE-SIDE push on srv2 trying to delete `refs/heads/feat` (`d1 -> 0`) inside the
+    // commit window MUST be rejected with Conflict (exit 4), preventing silent split-brain!
+    let zero2 = "0".repeat(64);
+    let opp_err = bolt_bridge::pre_receive(&real_git, &srv2, &srv1, &format!("{d1_oid} {zero2} refs/heads/feat\n")).unwrap_err();
+    assert_eq!(opp_err.kind(), bolt_bridge::ErrorKind::Conflict, "opposite-side delete during pending push must fail with Conflict");
+
+    // Meanwhile, a SAME-SIDE retry on srv1 (`0 -> c1`) succeeds (self-healing!), and post-receive clears the journal!
+    bolt_bridge::pre_receive(&real_git, &srv1, &srv2, &format!("{zero1} {c1_oid} refs/heads/feat\n")).unwrap();
+    git(&srv1, &home, &["update-ref", "refs/heads/feat", &c1_oid]);
+    bolt_bridge::post_receive(&real_git, &srv1, &srv2, &format!("{zero1} {c1_oid} refs/heads/feat\n")).unwrap();
+    assert!(!srv1.join("bolt-bridge.pending").exists());
+    bridge_ok(&home, &["verify", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+}
+
+#[test]
+fn parse_hook_lines_preserves_unicode_whitespace_and_verify_covers_custom_refs() {
+    let oid = "11".repeat(20);
+    let zero = "0".repeat(40);
+    let line = format!("{zero} {oid} refs/heads/release\u{00a0}\n");
+    let parsed = bolt_bridge::parse_hook_lines(&line, git_bolt::git::ObjectFormat::Sha1).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].refname, "refs/heads/release\u{00a0}", "parse_hook_lines must not trim Unicode whitespace");
+
+    let td = TestDir::create("custom-ref-verify");
+    let home = td.home();
+    let srv1 = td.path().join("srv1.git");
+    let srv2 = td.path().join("srv2.git");
+    let seed = td.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    git(&seed, &home, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    fs::write(seed.join("a.txt"), "v1\n").unwrap();
+    git(&seed, &home, &["add", "a.txt"]);
+    git(&seed, &home, &["commit", "-q", "-m", "c1"]);
+    fs::create_dir_all(&srv1).unwrap();
+    git(&srv1, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&seed, &home, &["push", "-q", srv1.to_str().unwrap(), "main"]);
+    bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+
+    let c1 = td.path().join("c1");
+    git(td.path(), &home, &["clone", "-q", srv1.to_str().unwrap(), c1.to_str().unwrap()]);
+    git(&c1, &home, &["push", "-q", "origin", "HEAD:refs/notes/commits"]);
+    bridge_ok(&home, &["verify", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+
+    // Delete `refs/notes/commits` on srv2 -> verify MUST catch custom-ref divergence (exit 2)!
+    git(&srv2, &home, &["update-ref", "-d", "refs/notes/commits"]);
+    let ver = bridge(&home, &["verify", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+    assert_eq!(ver.status.code(), Some(2), "verify must catch divergence outside refs/heads & refs/tags");
+}
+
+#[test]
+fn duplicate_b31_commits_survive_cleared_bolt_b3_without_cas_lockout_or_reparenting() {
+    let td = TestDir::create("dup-b31");
+    let home = td.home();
+    let srv1 = td.path().join("srv1.git");
+    let srv2 = td.path().join("srv2.git");
+    fs::create_dir_all(&srv1).unwrap();
+    git(&srv1, &home, &["init", "--bare", "-q", "-b", "plain", "--object-format=sha1"]);
+
+    let blob = git_in(&srv1, &home, &["hash-object", "-w", "--stdin"], b"hello\n").trim().to_owned();
+    let tree = git_in(&srv1, &home, &["mktree"], format!("100644 blob {blob}\thello.txt\n").as_bytes()).trim().to_owned();
+    let raw_plain = format!("tree {tree}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nsame\n");
+    let raw_signed = format!(
+        "tree {tree}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n FAKE\n -----END PGP SIGNATURE-----\n\nsame\n"
+    );
+    let c_plain = git_in(&srv1, &home, &["hash-object", "-t", "commit", "-w", "--stdin"], raw_plain.as_bytes()).trim().to_owned();
+    let c_signed = git_in(&srv1, &home, &["hash-object", "-t", "commit", "-w", "--stdin"], raw_signed.as_bytes()).trim().to_owned();
+    git(&srv1, &home, &["update-ref", "refs/heads/plain", &c_plain]);
+    git(&srv1, &home, &["update-ref", "refs/heads/signed", &c_signed]);
+    bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+    let d_signed = git(&srv2, &home, &["rev-parse", "refs/heads/signed"]).trim().to_owned();
+
+    // Clear derived `bolt-b3/` on srv2, then push a child commit on top of `signed` from a SHA-1 client!
+    fs::remove_dir_all(srv2.join("bolt-b3")).unwrap();
+    let c1 = td.path().join("c1");
+    git(td.path(), &home, &["clone", "-q", "-b", "signed", srv1.to_str().unwrap(), c1.to_str().unwrap()]);
+    fs::write(c1.join("next.txt"), "next\n").unwrap();
+    git(&c1, &home, &["add", "next.txt"]);
+    git(&c1, &home, &["commit", "-q", "-m", "child of signed"]);
+    git(&c1, &home, &["push", "-q", "origin", "signed"]);
+
+    // Parent on srv2 MUST stay `d_signed` (NOT reparented onto `d_plain`!)
+    assert_eq!(git(&srv2, &home, &["rev-parse", "refs/heads/signed~1"]).trim(), d_signed);
+    bridge_ok(&home, &["verify", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+}
+
+#[test]
+fn rejects_poisoned_index_trees_symref_index_and_cli_edge_cases_plus_full_submodule_path() {
+    let td = TestDir::create("index-and-cli-hardening");
+    let home = td.home();
+    let srv1 = td.path().join("srv1.git");
+    let srv2 = td.path().join("srv2.git");
+    let seed = td.path().join("seed");
+    fs::create_dir_all(&seed).unwrap();
+    // Branch and tag share name `release` -> `init-pair` must preserve `refs/heads/release` (NOT `heads/release`)!
+    git(&seed, &home, &["init", "-q", "-b", "release", "--object-format=sha1"]);
+    fs::write(seed.join("README.md"), "hi\n").unwrap();
+    git(&seed, &home, &["add", "README.md"]);
+    git(&seed, &home, &["commit", "-q", "-m", "c1"]);
+    git(&seed, &home, &["tag", "release", "HEAD"]);
+    fs::create_dir_all(&srv1).unwrap();
+    git(&srv1, &home, &["init", "--bare", "-q", "-b", "release", "--object-format=sha1"]);
+    git(&seed, &home, &["push", "-q", srv1.to_str().unwrap(), "refs/heads/release", "refs/tags/release"]);
+
+    bridge_ok(&home, &["init-pair", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
+    assert_eq!(git(&srv2, &home, &["symbolic-ref", "HEAD"]).trim(), "refs/heads/release");
+
+    // 1. `--ref --help` must NOT exit 0!
+    let bad_help = bridge(&home, &["sync", srv1.to_str().unwrap(), srv2.to_str().unwrap(), "--ref", "--help"]);
+    assert_eq!(bad_help.status.code(), Some(1));
+
+    // 2. Non-empty non-bare directory must be refused by `sync`!
+    let non_empty = td.path().join("not-a-bare-repo");
+    fs::create_dir_all(&non_empty).unwrap();
+    fs::write(non_empty.join("file.txt"), "keep me\n").unwrap();
+    let bad_dir = bridge(&home, &["sync", srv1.to_str().unwrap(), non_empty.to_str().unwrap()]);
+    assert_eq!(bad_dir.status.code(), Some(1));
+    assert!(!non_empty.join("HEAD").exists());
+
+    // 3. Point `refs/bolt/index` to normal repo commit (contains `README.md`) -> exit 3 (CorruptStore)!
+    let orig_idx = git(&srv1, &home, &["rev-parse", "refs/bolt/index"]).trim().to_owned();
+    let main_oid = git(&srv1, &home, &["rev-parse", "refs/heads/release"]).trim().to_owned();
+    git(&srv1, &home, &["update-ref", "refs/bolt/index", &main_oid]);
+    assert_eq!(bridge(&home, &["status", srv1.to_str().unwrap(), srv2.to_str().unwrap()]).status.code(), Some(3));
+
+    // 3b. Index commit containing a valid shard PLUS an unexpected `extra.txt` entry -> exit 3 (CorruptStore)!
+    let orig_ls = git(&srv1, &home, &["ls-tree", &orig_idx]);
+    let extra_blob = git_in(&srv1, &home, &["hash-object", "-w", "--stdin"], b"junk\n").trim().to_owned();
+    let bad_tree = git_in(&srv1, &home, &["mktree"], format!("{orig_ls}100644 blob {extra_blob}\textra.txt\n").as_bytes()).trim().to_owned();
+    let bad_idx = git_in(
+        &srv1,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {bad_tree}\nauthor git-bolt <git-bolt@localhost> 0 +0000\ncommitter git-bolt <git-bolt@localhost> 0 +0000\n\ngit-bolt index v3 (b31)\n")
+            .as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    git(&srv1, &home, &["update-ref", "refs/bolt/index", &bad_idx]);
+    assert_eq!(bridge(&home, &["status", srv1.to_str().unwrap(), srv2.to_str().unwrap()]).status.code(), Some(3));
+
+    // 4. Symbolic `refs/bolt/index` -> exit 3 (CorruptStore), NOT exit 4!
+    git(&srv1, &home, &["symbolic-ref", "refs/bolt/index", "refs/heads/release"]);
+    assert_eq!(bridge(&home, &["status", srv1.to_str().unwrap(), srv2.to_str().unwrap()]).status.code(), Some(3));
+    git(&srv1, &home, &["update-ref", "--no-deref", "refs/bolt/index", &orig_idx]);
+
+    // 5. Nested submodule `src/vendor/sub` in bulk sync must report FULL repo-relative path!
+    let sub_src = td.path().join("sub-nested-src.git");
+    let sub_dst = td.path().join("sub-nested-dst.git");
+    let sw = td.path().join("sw");
+    fs::create_dir_all(&sw).unwrap();
+    git(&sw, &home, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&sw, &home, &["update-index", "--add", "--cacheinfo", "160000,1234567890abcdef1234567890abcdef12345678,src/vendor/sub"]);
+    git(&sw, &home, &["commit", "-q", "-m", "nested sub"]);
+    fs::create_dir_all(&sub_src).unwrap();
+    git(&sub_src, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&sw, &home, &["push", "-q", sub_src.to_str().unwrap(), "main"]);
+    let sub_out = bridge(&home, &["sync", sub_src.to_str().unwrap(), sub_dst.to_str().unwrap()]);
+    assert_eq!(sub_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&sub_out.stderr).contains("src/vendor/sub"),
+        "expected full repo-relative submodule path, got: {}",
+        String::from_utf8_lossy(&sub_out.stderr)
+    );
+}
+
+#[test]
+fn diamond_merge_dag_verifies_in_linear_time() {
+    // 25 stacked diamond merges (2^25 = 33M paths!) — proves `compute_commit_b3` is O(V + E), never exponential!
+    let td = TestDir::create("diamond-dag");
+    let home = td.home();
+    let src = td.path().join("src.git");
+    let dst = td.path().join("dst.git");
+    fs::create_dir_all(&src).unwrap();
+    git(&src, &home, &["init", "--bare", "-q", "-b", "main", "--object-format=sha1"]);
+
+    let blob = git_in(&src, &home, &["hash-object", "-w", "--stdin"], b"dag\n").trim().to_owned();
+    let tree = git_in(&src, &home, &["mktree"], format!("100644 blob {blob}\tdag.txt\n").as_bytes()).trim().to_owned();
+    let mut tip = git_in(
+        &src,
+        &home,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        format!("tree {tree}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nroot\n").as_bytes(),
+    )
+    .trim()
+    .to_owned();
+    for i in 1..=25u32 {
+        let left = git_in(
+            &src,
+            &home,
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            format!("tree {tree}\nparent {tip}\nauthor A <a@b> {} +0000\ncommitter A <a@b> {} +0000\n\nL{i}\n", i * 3, i * 3).as_bytes(),
+        )
+        .trim()
+        .to_owned();
+        let right = git_in(
+            &src,
+            &home,
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            format!("tree {tree}\nparent {tip}\nauthor A <a@b> {} +0000\ncommitter A <a@b> {} +0000\n\nR{i}\n", i * 3 + 1, i * 3 + 1).as_bytes(),
+        )
+        .trim()
+        .to_owned();
+        tip = git_in(
+            &src,
+            &home,
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            format!("tree {tree}\nparent {left}\nparent {right}\nauthor A <a@b> {} +0000\ncommitter A <a@b> {} +0000\n\nM{i}\n", i * 3 + 2, i * 3 + 2)
+                .as_bytes(),
+        )
+        .trim()
+        .to_owned();
+    }
+    git(&src, &home, &["update-ref", "refs/heads/main", &tip]);
+    bridge_ok(&home, &["sync", src.to_str().unwrap(), dst.to_str().unwrap()]);
+    bridge_ok(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
+}

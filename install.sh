@@ -58,9 +58,9 @@ main() {
 	esac
 	[ ${#sha256} -eq 64 ] && [ ${#b3} -eq 64 ] || die "the digests in this script must have 64 characters each"
 	if command -v sha256sum >/dev/null 2>&1; then
-		sha256_tool=sha256sum
+		calc_sha256() { sha256sum; }
 	elif command -v shasum >/dev/null 2>&1; then
-		sha256_tool='shasum -a 256'
+		calc_sha256() { shasum -a 256; }
 	else
 		die "need sha256sum or shasum on PATH"
 	fi
@@ -75,7 +75,7 @@ main() {
 	url=$REPO/releases/download/$TAG/$asset
 	curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp/bolt-bridge" "$url" || die "download failed: $url"
 
-	out=$($sha256_tool <"$tmp/bolt-bridge") || die "$sha256_tool failed"
+	out=$(calc_sha256 <"$tmp/bolt-bridge") || die "SHA-256 verification command failed"
 	[ "${out%% *}" = "$sha256" ] || die "SHA-256 mismatch for $asset"
 	if command -v b3sum >/dev/null 2>&1; then
 		out=$(b3sum <"$tmp/bolt-bridge") || die "b3sum failed"

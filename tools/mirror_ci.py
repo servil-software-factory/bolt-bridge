@@ -53,14 +53,26 @@ def sanitize_url(url: str) -> str:
     host = parts.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    netloc = f"{host}:{parts.port}" if parts.port else host
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port else host
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
-def run(cmd, cwd=None, env=None, check=True):
-    p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env, capture_output=True, text=True)
+def run(cmd, cwd=None, env=None, check=True, redact=()):
+    p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, env=env, capture_output=True, encoding="utf-8", errors="replace")
     if check and p.returncode != 0:
-        raise RuntimeError(f"command {cmd} failed (rc={p.returncode}):\nSTDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}")
+        cmd_s = repr(cmd)
+        out_s = p.stdout
+        err_s = p.stderr
+        for secret, repl in redact:
+            if secret:
+                cmd_s = cmd_s.replace(secret, repl)
+                out_s = out_s.replace(secret, repl)
+                err_s = err_s.replace(secret, repl)
+        raise RuntimeError(f"command {cmd_s} failed (rc={p.returncode}):\nSTDOUT:\n{out_s}\nSTDERR:\n{err_s}")
     return p
 
 
@@ -91,7 +103,9 @@ def main() -> int:
     git_bolt_bin = resolve_executable(args.git_bolt) if args.git_bolt else ""
     if args.repo_url and not args.repo_url.startswith(("https://", "http://")):
         raise ValueError(f"--repo-url must use http:// or https://, got {args.repo_url!r}")
-    if ":" in args.branch or args.branch.startswith("-"):
+    if any(ch.isspace() for ch in args.branch) or ":" in args.branch or "*" in args.branch or args.branch.startswith("-"):
+        raise ValueError(f"invalid --branch {args.branch!r}")
+    if run(["git", "check-ref-format", "--branch", args.branch], env=env, check=False).returncode != 0:
         raise ValueError(f"invalid --branch {args.branch!r}")
     pub_upstream = sanitize_url(args.upstream)
 
@@ -105,9 +119,14 @@ def main() -> int:
         sha1.mkdir(parents=True, exist_ok=True)
         run(["git", "init", "--bare", "-q", "-b", args.branch, "--object-format=sha1"], sha1, env)
 
-    prev_tip = run(["git", "--git-dir", str(sha1), "rev-parse", "--verify", ref], env=env, check=False).stdout.strip()
+    prev_probe = run(["git", "--git-dir", str(sha1), "rev-parse", "--verify", "--quiet", ref], env=env, check=False)
+    prev_tip = prev_probe.stdout.strip() if prev_probe.returncode == 0 else None
     t_fetch0 = time.perf_counter()
-    run(["git", "--git-dir", str(sha1), "fetch", "--no-tags", "--force", "--", args.upstream, f"+{ref}:{ref}"], env=env)
+    run(
+        ["git", "--git-dir", str(sha1), "fetch", "--no-tags", "--force", "--", args.upstream, f"+{ref}:{ref}"],
+        env=env,
+        redact=((args.upstream, pub_upstream),),
+    )
     fetch_s = time.perf_counter() - t_fetch0
     new_tip = run(["git", "--git-dir", str(sha1), "rev-parse", ref], env=env).stdout.strip()
 
@@ -121,28 +140,33 @@ def main() -> int:
 
     sha256_tip = run(["git", "--git-dir", str(sha256), "rev-parse", ref], env=env).stdout.strip()
     commit_count = int(run(["git", "--git-dir", str(sha1), "rev-list", "--count", ref], env=env).stdout.strip())
-    new_commits = 0
-    if prev_tip and prev_tip != new_tip:
-        cnt = run(["git", "--git-dir", str(sha1), "rev-list", "--count", f"{prev_tip}..{new_tip}"], env=env, check=False).stdout.strip()
-        new_commits = int(cnt) if cnt.isdigit() else commit_count
-    elif not prev_tip:
+    new_commits = None
+    if prev_tip is None:
         new_commits = commit_count
+    elif prev_tip == new_tip:
+        new_commits = 0
+    else:
+        cnt_p = run(["git", "--git-dir", str(sha1), "rev-list", "--count", f"{prev_tip}..{new_tip}"], env=env, check=False)
+        if cnt_p.returncode == 0 and cnt_p.stdout.strip().isdigit():
+            new_commits = int(cnt_p.stdout.strip())
 
     b3_tip = ""
     index_fetch_ok = False
     if git_bolt_bin:
-        p = run([git_bolt_bin, "id", ref], cwd=sha256, env=env, check=False)
-        if p.returncode == 0:
-            b3_tip = p.stdout.strip().splitlines()[0].strip()
-            idx_td = Path(tempfile.mkdtemp(prefix="bolt-index-check-"))
-            try:
-                run(["git", "init", "-q", "-b", "check", "--object-format=sha256"], idx_td, env)
-                got = run([git_bolt_bin, "index", "fetch", str(sha256), b3_tip], idx_td, env).stdout.strip()
-                if got != sha256_tip:
-                    raise RuntimeError(f"git-bolt index fetch mismatch: got {got}, expected {sha256_tip}")
-                index_fetch_ok = True
-            finally:
-                shutil.rmtree(idx_td, ignore_errors=True)
+        p = run([git_bolt_bin, "id", ref], cwd=sha256, env=env, check=True)
+        lines = p.stdout.strip().splitlines()
+        if not lines or not lines[0].strip():
+            raise RuntimeError("git-bolt id produced empty output")
+        b3_tip = lines[0].strip()
+        idx_td = Path(tempfile.mkdtemp(prefix="bolt-index-check-"))
+        try:
+            run(["git", "init", "-q", "-b", "check", "--object-format=sha256"], idx_td, env)
+            got = run([git_bolt_bin, "index", "fetch", str(sha256), b3_tip], idx_td, env).stdout.strip()
+            if got != sha256_tip:
+                raise RuntimeError(f"git-bolt index fetch mismatch: got {got}, expected {sha256_tip}")
+            index_fetch_ok = True
+        finally:
+            shutil.rmtree(idx_td, ignore_errors=True)
 
     bundle_info = None
     if args.bundle_out:
@@ -173,12 +197,13 @@ def main() -> int:
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
 
+    delta_str = f"+{new_commits}" if new_commits is not None else "n/a"
     b3_line = f"| Canonical 256-bit BLAKE3 (`git-bolt` 6) | `{b3_tip}` |\n" if b3_tip else ""
     bundle_md = (
         f"\n## Native SHA-256 Git Bundle\n\n"
         f"- File: `{bundle_info['file']}` ({bundle_info['bytes'] / (1024*1024):.1f} MiB)\n"
         f"- SHA-256: `{bundle_info['sha256']}`\n"
-        f"- Clone natively as SHA-256: `git clone {bundle_info['file']} repo && cd repo && git rev-parse --show-object-format`\n"
+        f"- Clone natively as SHA-256: `git clone --branch {args.branch} {bundle_info['file']} repo && cd repo && git rev-parse --show-object-format`\n"
         if bundle_info
         else ""
     )
@@ -188,7 +213,7 @@ def main() -> int:
         f"| Metric | Value |\n|---|---|\n"
         f"| Updated (UTC) | `{now}` |\n"
         f"| Upstream | `{pub_upstream}` (`{args.branch}`) |\n"
-        f"| Total Commits Bridged | **{commit_count:,}** (+{new_commits} this run in {sync_s:.2f} s) |\n"
+        f"| Total Commits Bridged | **{commit_count:,}** ({delta_str} this run in {sync_s:.2f} s) |\n"
         f"| SHA-1 Tip | `{new_tip}` |\n"
         f"| Native SHA-256 Tip | `{sha256_tip}` |\n"
         f"{b3_line}"
@@ -219,7 +244,7 @@ a{{color:#2563eb;text-decoration:none}}a:hover{{text-decoration:underline}}
   {repo_link}<a href="https://github.com/servil-software-factory/bolt-bridge">bolt-bridge</a> · <a href="https://github.com/servil-software-factory/git-bolt">git-bolt</a> · <a href="metrics.json">metrics.json</a></p>
   <table>
     <tr><th>Upstream Repository</th><td><code>{esc(pub_upstream)}</code> (branch <code>{esc(args.branch)}</code>)</td></tr>
-    <tr><th>Total Commits Bridged</th><td><strong>{commit_count:,}</strong> (+{new_commits} this run in {sync_s:.2f}s)</td></tr>
+    <tr><th>Total Commits Bridged</th><td><strong>{commit_count:,}</strong> ({esc(delta_str)} this run in {sync_s:.2f}s)</td></tr>
     <tr><th>SHA-1 Commit Tip</th><td><code>{esc(new_tip)}</code></td></tr>
     <tr><th>Native SHA-256 Commit Tip</th><td><code>{esc(sha256_tip)}</code></td></tr>
     {b3_row}
@@ -229,7 +254,7 @@ a{{color:#2563eb;text-decoration:none}}a:hover{{text-decoration:underline}}
 </body></html>
 """
     (out_dir / "index.html").write_text(page, encoding="utf-8")
-    print(f"mirror_ci OK: {args.name} ({commit_count} commits, +{new_commits}, parity=PASS)")
+    print(f"mirror_ci OK: {args.name} ({commit_count} commits, {delta_str}, parity=PASS)")
     return 0
 
 

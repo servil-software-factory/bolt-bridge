@@ -30,19 +30,19 @@ Every bridged ref update MUST satisfy four invariants:
 Both repositories publish and incrementally update `refs/bolt/index` in the format of `SPEC.md` §6 of `git-bolt` 6 (`GBIX` v3, `b31`), for `git bolt index lookup` and `git bolt index fetch`. Legacy `git-bolt <= 5` indexes (`GBIX` version `< 3`) are detected by shard header inspection and rebuilt cleanly on the next update; malformed non-`GBIX` shards fail closed with exit code `3`. Direct client pushes to `refs/bolt/*` or `refs/replace/*` (case-insensitive) are **rejected** by `pre-receive` and `sync`; internal `bolt-bridge` updates advance `refs/bolt/index` directly via atomic `git update-ref` transactions and cross-verify every lookup against checksummed `bolt-b3/` shards (or fresh commit verification).
 
 ### 3.2 Checksummed Local Digest Shards (`bolt-b3/<00..ff>`)
-Each 256-way sharded local digest cache (`GitOid -> 32-byte BLAKE3 digest`, covering commits, trees, and blobs, sharded by `oid[0]`) uses the `BBRV` v3 binary layout:
+Each 256-way sharded local digest cache (`GitOid -> (ObjKind, 32-byte BLAKE3 digest)`, covering commits, trees, and blobs, sharded by `oid[0]`) uses the `BBRV` v4 binary layout:
 ```text
 bytes 0..4       : magic      = "BBRV"
-byte  4          : version    = 3
+byte  4          : version    = 4
 byte  5          : oid_len    = 20 (SHA-1) or 32 (SHA-256)
 byte  6          : shard_byte = 0x00..=0xff (MUST match filename)
 byte  7          : flags      = 0x00
-bytes 8..(N-32)  : sorted, strictly ascending, unique rows of (oid_len - 1 + 32) bytes:
-                     [ oid[1..oid_len] ] [ blake3_digest (32 bytes) ]
-bytes (N-32)..N  : 32-byte BLAKE3 checksum over bytes 0..(N-32), in key derivation mode
-                   with the context "bolt-bridge digest shard v3"
+bytes 8..(N-32)  : sorted, strictly ascending, unique rows of (oid_len - 1 + 1 + 32) bytes:
+                     [ oid[1..oid_len] ] [ obj_kind (1=commit, 2=tree, 3=blob) ] [ blake3_digest (32 bytes) ]
+bytes (N-32)..N  : 32-byte BLAKE3 integrity checksum over bytes 0..(N-32), in key derivation mode
+                   with the context "bolt-bridge digest shard v4"
 ```
-Readers refuse symlinks, verify magic/version/oid_len/shard_byte/flags, stride divisibility, strictly ascending OIDs, and the trailing 32-byte BLAKE3 checksum before trusting any record (failing closed with exit code `3`). Writers perform monotonic union, detect conflicting digests for the same OID (exit code `2`), and commit shards atomically via fsynced sibling temp file + rename. Derived `bolt-b3/` stores are purely local caches; Git objects and refs remain the sole source of truth and `bolt-bridge verify` always verifies raw Git objects strictly uncached.
+Readers refuse symlinks, verify magic/version/oid_len/shard_byte/flags, valid `obj_kind`, stride divisibility, strictly ascending OIDs, and the trailing 32-byte BLAKE3 integrity checksum before trusting any record (failing closed with exit code `3`). Writers perform monotonic union, detect conflicting kind or digest for the same OID (exit code `2`), and commit shards atomically via fsynced sibling temp file + rename + parent directory fsync. Derived `bolt-b3/` stores are purely local caches (integrity-checked against corruption, not a secret MAC); Git objects and refs remain the sole source of truth and `bolt-bridge verify` always verifies raw Git objects strictly uncached.
 
 ## 4. Process Exit Codes
 

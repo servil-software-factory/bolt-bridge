@@ -19,7 +19,7 @@ fn usage() -> &'static str {
 \n\
 USAGE:\n\
   bolt-bridge init-pair <repo-a.git> <repo-b.git> [--force]\n\
-  bolt-bridge sync      <src.git> <dst.git> [--all | --ref <refname>...] [--prune] [--force]\n\
+  bolt-bridge sync      <src.git> <dst.git> [--all | --ref <refname> [--ref <refname>]...] [--prune] [--force]\n\
   bolt-bridge verify    <repo-a.git> <repo-b.git>\n\
   bolt-bridge status    <repo-a.git> <repo-b.git> [--json]\n\
   bolt-bridge hook      pre-receive  --peer <peer.git>\n\
@@ -58,10 +58,6 @@ fn run() -> Result<(), BridgeError> {
     let real_git = resolve_real_git();
     let sub = args[0].as_str();
     let rest = &args[1..];
-    if rest.iter().any(|a| a == "-h" || a == "--help") {
-        print!("{}", usage());
-        return Ok(());
-    }
 
     match sub {
         "init-pair" => {
@@ -69,6 +65,10 @@ fn run() -> Result<(), BridgeError> {
             let mut force = false;
             for arg in rest {
                 match arg.as_str() {
+                    "-h" | "--help" => {
+                        print!("{}", usage());
+                        return Ok(());
+                    }
                     "--force" => force = true,
                     s if s.starts_with('-') => return Err(BridgeError::general(format!("unknown flag for init-pair: {s}"))),
                     s => pos.push(PathBuf::from(s)),
@@ -96,6 +96,10 @@ fn run() -> Result<(), BridgeError> {
             let mut it = rest.iter();
             while let Some(arg) = it.next() {
                 match arg.as_str() {
+                    "-h" | "--help" => {
+                        print!("{}", usage());
+                        return Ok(());
+                    }
                     "--all" => all = true,
                     "--prune" => prune = true,
                     "--force" => force = true,
@@ -105,7 +109,9 @@ fn run() -> Result<(), BridgeError> {
                 }
             }
             if pos.len() != 2 {
-                return Err(BridgeError::general("usage: bolt-bridge sync <src.git> <dst.git> [--all | --ref <refname>...] [--prune] [--force]"));
+                return Err(BridgeError::general(
+                    "usage: bolt-bridge sync <src.git> <dst.git> [--all | --ref <refname> [--ref <refname>]...] [--prune] [--force]",
+                ));
             }
             let selection = match (all, refs.is_empty(), prune) {
                 (true, false, _) => return Err(BridgeError::general("--all and --ref are mutually exclusive")),
@@ -121,6 +127,10 @@ fn run() -> Result<(), BridgeError> {
             Ok(())
         }
         "verify" => {
+            if rest.first().is_some_and(|a| a == "-h" || a == "--help") {
+                print!("{}", usage());
+                return Ok(());
+            }
             if rest.len() != 2 {
                 return Err(BridgeError::general("usage: bolt-bridge verify <repo-a.git> <repo-b.git>"));
             }
@@ -133,6 +143,10 @@ fn run() -> Result<(), BridgeError> {
             let mut json = false;
             for arg in rest {
                 match arg.as_str() {
+                    "-h" | "--help" => {
+                        print!("{}", usage());
+                        return Ok(());
+                    }
                     "--json" => json = true,
                     s if s.starts_with('-') => return Err(BridgeError::general(format!("unknown flag for status: {s}"))),
                     s => pos.push(PathBuf::from(s)),

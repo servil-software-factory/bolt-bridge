@@ -122,15 +122,36 @@ fn multi_ref_push_atomicity_prevents_partial_peer_mutation() {
     let main_after_2 = git(&srv2, &home, &["rev-parse", "refs/heads/main"]).trim().to_owned();
     assert_eq!(main_after_2, main_before_2, "valid first ref `main` must NOT be committed on peer when second ref fails!");
 
-    // Self-heal a half-applied push (peer committed new target, local repo aborted before updating ref):
+    // Also verify Pass-2 atomicity (both refs pass CAS, ref #2 fails mid-translation on a 160000 submodule):
+    // `main` MUST remain completely untouched on srv2!
+    git(&c1, &home, &["checkout", "-q", "-b", "bad-sub", "origin/main"]);
+    git(&c1, &home, &["update-index", "--add", "--cacheinfo", "160000,1234567890abcdef1234567890abcdef12345678,sub"]);
+    git(&c1, &home, &["commit", "-q", "-m", "sub commit"]);
+    let sub_push = git_raw(&c1, &home, &["push", "origin", "main", "bad-sub"]);
+    assert!(!sub_push.status.success(), "multi-ref push with submodule on second ref must fail");
+    assert_eq!(
+        git(&srv2, &home, &["rev-parse", "refs/heads/main"]).trim(),
+        main_before_2,
+        "valid first ref `main` must NOT be committed when second ref fails in Pass 2!"
+    );
+
+    // Self-heal a genuine half-applied push (pre-receive committed peer & wrote bolt-bridge.pending,
+    // then local Git aborted before committing `srv1` / running `post-receive`):
     // retrying the identical push from c1 brings `srv1` back into parity cleanly!
     git(&srv2, &home, &["update-ref", "refs/heads/other", &other_before_2]);
     let old_main_1 = git(&srv1, &home, &["rev-parse", "refs/heads/main"]).trim().to_owned();
+    let saved_post = srv1.join("hooks/post-receive");
+    let bak_post = td.path().join("post-receive.bak");
+    fs::rename(&saved_post, &bak_post).unwrap();
     git(&c1, &home, &["push", "-q", "origin", "main"]);
     assert_eq!(git(&srv1, &home, &["rev-parse", "refs/heads/main"]).trim(), c1_main);
+    assert!(srv1.join("bolt-bridge.pending").is_file(), "pending journal must exist before post-receive runs");
+    // Simulate local abort before srv1 updated main (pending journal still records this exact transition!).
     git(&srv1, &home, &["update-ref", "refs/heads/main", &old_main_1]);
+    fs::rename(&bak_post, &saved_post).unwrap();
     git(&c1, &home, &["push", "-q", "origin", "main"]);
     assert_eq!(git(&srv1, &home, &["rev-parse", "refs/heads/main"]).trim(), c1_main);
+    assert!(!srv1.join("bolt-bridge.pending").exists(), "post-receive must clear completed pending journal");
     bridge_ok(&home, &["verify", srv1.to_str().unwrap(), srv2.to_str().unwrap()]);
 }
 

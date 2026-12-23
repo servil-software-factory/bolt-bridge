@@ -8,8 +8,8 @@
 //! and verification that both forms of a commit have one BLAKE3 digest (`VerifiedCommit`).
 
 use crate::error::BridgeError;
-use crate::git::BatchReader;
-use crate::store::DigestCache;
+use crate::git::{BatchReader, hash_git_object};
+use crate::store::{DigestCache, ObjKind};
 use git_bolt::canonical::{GIT_TAG_SIG_MARKERS, Target, canonical_commit, canonical_tree, canonicalize_mode, hash_commit, hash_directory, hash_file};
 use git_bolt::digest::{B3Digest, Digest, Format};
 use git_bolt::git::{GitOid, ObjectFormat};
@@ -42,6 +42,9 @@ impl VerifiedCommit {
     ) -> Result<Self, BridgeError> {
         if src.format() == dst.format() {
             return Err(BridgeError::verification(format!("commit {} and {} have the same object format", src.to_hex(), dst.to_hex())));
+        }
+        if hash_git_object(src.format(), "commit", src_raw) != src || hash_git_object(dst.format(), "commit", dst_raw) != dst {
+            return Err(BridgeError::verification(format!("commit OID/payload mismatch for {} -> {}", src.to_hex(), dst.to_hex())));
         }
         let same = |what: &str, a: B3Digest, b: B3Digest| {
             let differ =
@@ -104,7 +107,9 @@ impl TreeMode {
     }
 
     pub const fn is_gitlink(&self) -> bool {
-        (self.bits & 0o170000) == 0o160000
+        // Match Git's `canon_mode`: any mode not regular file (10xxxx), symlink (12xxxx), or dir (04xxxx) is a gitlink.
+        let ft = self.bits & 0o170000;
+        !matches!(ft, 0o040000 | 0o100000 | 0o120000)
     }
 }
 
@@ -139,6 +144,9 @@ impl<'a> Iterator for TreeIter<'a> {
             let mode = TreeMode::parse(&self.raw[self.pos..sp])?;
             let nul = self.raw[sp + 1..].iter().position(|&b| b == 0).ok_or_else(|| BridgeError::general("malformed tree entry name"))? + sp + 1;
             let name = &self.raw[sp + 1..nul];
+            if name.is_empty() {
+                return Err(BridgeError::general("empty filename in tree entry"));
+            }
             let oid_start = nul + 1;
             let oid_end = oid_start + self.fmt.oid_len();
             if oid_end > self.raw.len() {
@@ -197,7 +205,7 @@ fn parse_git_headers(raw: &[u8], kind: &str) -> Result<(Vec<(String, Vec<u8>)>, 
     let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
     for line in hdr_block.split(|&b| b == b'\n') {
         if line.is_empty() {
-            continue;
+            return Err(BridgeError::general(format!("empty line in {kind} header block")));
         }
         if line.starts_with(b" ") {
             let last = headers.last_mut().ok_or_else(|| BridgeError::general(format!("{kind} header continuation without header")))?;
@@ -298,7 +306,7 @@ where
     F: FnMut(GitOid) -> Result<ParsedTag, BridgeError>,
 {
     let mut seen = HashSet::new();
-    for _ in 0..=MAX_TAG_DEPTH {
+    for _ in 0..MAX_TAG_DEPTH {
         if !seen.insert(cur) {
             return Err(BridgeError::general(format!("cyclic mergetag tag target {}", cur.to_hex())));
         }
@@ -583,20 +591,20 @@ pub fn hash_tree(entries: &[RawTreeEntry], targets: &[Target]) -> Result<B3Diges
 }
 
 /// Iteratively compute canonical `b3_tree` for `root_tree_oid` using a heap work stack,
-/// `MAX_TREE_DEPTH` enforcement, and a cycle guard.
+/// `MAX_TREE_DEPTH` enforcement, object-kind validation, and a cycle guard.
 pub fn compute_tree_b3(
     reader: &mut BatchReader,
     fmt: ObjectFormat,
     root_tree_oid: GitOid,
     blob_b3: &mut HashMap<GitOid, B3Digest>,
     tree_b3: &mut HashMap<GitOid, B3Digest>,
-    mut disk_cache: Option<(&mut DigestCache, &mut Vec<(GitOid, B3Digest)>)>,
+    mut disk_cache: Option<(&mut DigestCache, &mut Vec<(GitOid, ObjKind, B3Digest)>)>,
 ) -> Result<B3Digest, BridgeError> {
     if let Some(&d) = tree_b3.get(&root_tree_oid) {
         return Ok(d);
     }
     if let Some((ref mut dc, _)) = disk_cache
-        && let Some(d) = dc.lookup(root_tree_oid)?
+        && let Some(d) = dc.lookup(root_tree_oid, ObjKind::Tree)?
     {
         tree_b3.insert(root_tree_oid, d);
         return Ok(d);
@@ -640,7 +648,7 @@ pub fn compute_tree_b3(
                 let resolved = if let Some(&d) = tree_b3.get(&entry.oid) {
                     Some(d)
                 } else if let Some((ref mut dc, _)) = disk_cache
-                    && let Some(d) = dc.lookup(entry.oid)?
+                    && let Some(d) = dc.lookup(entry.oid, ObjKind::Tree)?
                 {
                     tree_b3.insert(entry.oid, d);
                     Some(d)
@@ -657,7 +665,7 @@ pub fn compute_tree_b3(
                 let d = if let Some(&cached) = blob_b3.get(&entry.oid) {
                     cached
                 } else if let Some((ref mut dc, _)) = disk_cache
-                    && let Some(disk) = dc.lookup(entry.oid)?
+                    && let Some(disk) = dc.lookup(entry.oid, ObjKind::Blob)?
                 {
                     blob_b3.insert(entry.oid, disk);
                     disk
@@ -670,7 +678,7 @@ pub fn compute_tree_b3(
                     let bd = hash_file(&braw);
                     blob_b3.insert(entry.oid, bd);
                     if let Some((_, ref mut nc)) = disk_cache {
-                        nc.push((entry.oid, bd));
+                        nc.push((entry.oid, ObjKind::Blob, bd));
                     }
                     bd
                 };
@@ -683,12 +691,100 @@ pub fn compute_tree_b3(
             let d = hash_tree(&done.entries, &done.targets)?;
             tree_b3.insert(done.oid, d);
             if let Some((_, ref mut nc)) = disk_cache {
-                nc.push((done.oid, d));
+                nc.push((done.oid, ObjKind::Tree, d));
             }
         }
     }
 
     Ok(tree_b3[&root_tree_oid])
+}
+
+/// Iteratively compute the canonical `git-bolt` 6 (`b31`) commit digest through `reader`
+/// (honoring `BOLT_BRIDGE_REAL_GIT`, scrubbed `GIT_*`, quarantine isolation, and fail-closed
+/// submodule rejection) with O(H) in-memory memoization across calls.
+pub fn compute_commit_b3(
+    reader: &mut BatchReader,
+    fmt: ObjectFormat,
+    tip_oid: GitOid,
+    blob_b3: &mut HashMap<GitOid, B3Digest>,
+    tree_b3: &mut HashMap<GitOid, B3Digest>,
+    commit_b3: &mut HashMap<GitOid, B3Digest>,
+    mut disk_cache: Option<(&mut DigestCache, &mut Vec<(GitOid, ObjKind, B3Digest)>)>,
+) -> Result<B3Digest, BridgeError> {
+    if let Some(&d) = commit_b3.get(&tip_oid) {
+        return Ok(d);
+    }
+    if let Some((ref mut dc, _)) = disk_cache
+        && let Some(d) = dc.lookup(tip_oid, ObjKind::Commit)?
+    {
+        commit_b3.insert(tip_oid, d);
+        return Ok(d);
+    }
+
+    let mut stack: Vec<(GitOid, bool)> = vec![(tip_oid, false)];
+    let mut visiting: HashSet<GitOid> = HashSet::new();
+    let mut visited: HashSet<GitOid> = HashSet::new();
+    let mut order: Vec<GitOid> = Vec::new();
+    let mut parsed_parents: HashMap<GitOid, Vec<GitOid>> = HashMap::new();
+
+    while let Some((oid, expanded)) = stack.pop() {
+        if commit_b3.contains_key(&oid) || visited.contains(&oid) {
+            continue;
+        }
+        if expanded {
+            visiting.remove(&oid);
+            visited.insert(oid);
+            order.push(oid);
+            continue;
+        }
+        if let Some((ref mut dc, _)) = disk_cache
+            && let Some(d) = dc.lookup(oid, ObjKind::Commit)?
+        {
+            commit_b3.insert(oid, d);
+            visited.insert(oid);
+            continue;
+        }
+        if !visiting.insert(oid) {
+            return Err(BridgeError::general(format!("cyclic parent commit reference at {}", oid.to_hex())));
+        }
+        let (kind, raw) = reader.read_object(&oid.to_hex())?.ok_or_else(|| BridgeError::general(format!("missing commit {}", oid.to_hex())))?;
+        if kind != "commit" {
+            return Err(BridgeError::general(format!("expected commit {}, got {kind}", oid.to_hex())));
+        }
+        let parsed = parse_commit_raw(&raw, fmt)?;
+        let parents = parsed.parents;
+        parsed_parents.insert(oid, parents.clone());
+        stack.push((oid, true));
+        for p in parents.into_iter().rev() {
+            if !commit_b3.contains_key(&p) && !visited.contains(&p) {
+                stack.push((p, false));
+            }
+        }
+    }
+
+    for oid in order {
+        if commit_b3.contains_key(&oid) {
+            continue;
+        }
+        let (kind, raw) = reader.read_object(&oid.to_hex())?.ok_or_else(|| BridgeError::general(format!("missing commit {}", oid.to_hex())))?;
+        if kind != "commit" {
+            return Err(BridgeError::general(format!("expected commit {}, got {kind}", oid.to_hex())));
+        }
+        let parsed = parse_commit_raw(&raw, fmt)?;
+        let tb3 = compute_tree_b3(reader, fmt, parsed.tree, blob_b3, tree_b3, disk_cache.as_mut().map(|(dc, nc)| (&mut **dc, &mut **nc)))?;
+        let parents = parsed_parents.remove(&oid).unwrap_or(parsed.parents);
+        let mut p_digests = Vec::with_capacity(parents.len());
+        for p in parents {
+            let pd = *commit_b3.get(&p).ok_or_else(|| BridgeError::general(format!("missing parent digest for {}", p.to_hex())))?;
+            p_digests.push(pd);
+        }
+        let d = hash_commit(Format::B31, &canonical_commit(Format::B31, &tb3, &p_digests, &raw));
+        commit_b3.insert(oid, d);
+        if let Some((_, ref mut nc)) = disk_cache {
+            nc.push((oid, ObjKind::Commit, d));
+        }
+    }
+    Ok(commit_b3[&tip_oid])
 }
 
 #[cfg(test)]
@@ -764,15 +860,18 @@ mod tests {
 
     #[test]
     fn verified_commit_rejects_same_format_and_parent_mismatch() {
-        let s1 = GitOid::from_hex(&"11".repeat(20), ObjectFormat::Sha1).unwrap();
-        let s2 = GitOid::from_hex(&"22".repeat(20), ObjectFormat::Sha1).unwrap();
-        let d1 = GitOid::from_hex(&"aa".repeat(32), ObjectFormat::Sha256).unwrap();
-        let raw = b"tree 1111111111111111111111111111111111111111\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nhi\n";
-        assert_eq!(VerifiedCommit::verify(s1, s2, [1; 32], [1; 32], &[], &[], raw, raw).unwrap_err().kind(), crate::error::ErrorKind::Verification);
+        let raw_s1 = b"tree 1111111111111111111111111111111111111111\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nhi\n";
+        let raw_d1 = b"tree aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nhi\n";
+        let s1 = hash_git_object(ObjectFormat::Sha1, "commit", raw_s1);
+        let d1 = hash_git_object(ObjectFormat::Sha256, "commit", raw_d1);
+        assert_eq!(VerifiedCommit::verify(s1, s1, [1; 32], [1; 32], &[], &[], raw_s1, raw_s1).unwrap_err().kind(), crate::error::ErrorKind::Verification);
         assert_eq!(
-            VerifiedCommit::verify(s1, d1, [1; 32], [1; 32], &[[2; 32]], &[[3; 32]], raw, raw).unwrap_err().kind(),
+            VerifiedCommit::verify(s1, d1, [1; 32], [1; 32], &[[2; 32]], &[[3; 32]], raw_s1, raw_d1).unwrap_err().kind(),
             crate::error::ErrorKind::Verification
         );
+        // Swapped/wrong OID must also fail closed!
+        let wrong_d = GitOid::from_hex(&"ff".repeat(32), ObjectFormat::Sha256).unwrap();
+        assert_eq!(VerifiedCommit::verify(s1, wrong_d, [1; 32], [1; 32], &[], &[], raw_s1, raw_d1).unwrap_err().kind(), crate::error::ErrorKind::Verification);
     }
 
     #[test]
