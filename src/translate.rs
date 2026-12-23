@@ -1,15 +1,18 @@
-//! Deterministic lossless Git object translation across SHA-1 <-> SHA-256:
-//! raw trees (preserving historical octal modes), commits (`mergetag`/`encoding` preserved,
-//! `bolt-links blake3-v3` translated, foreign `gpgsig`/`gpgsig-sha256` stripped), annotated
-//! tags (nested up to `MAX_TAG_DEPTH`), strict fail-closed submodule rejection, and
-//! non-tautological canonical 256-bit BLAKE3 H3 verification (`VerifiedCommit`).
+//! Deterministic lossless Git object translation across SHA-1 <-> SHA-256 matching
+//! Git's `hash-function-transition.txt` / `extensions.compatObjectFormat`:
+//! raw trees (preserving historical octal modes), commits (`gpgsig`/`gpgsig-sha256`
+//! preserved verbatim, `mergetag` embedded tags converted identically to standalone
+//! tags, `encoding` preserved, `bolt-links blake3-v3` translated), annotated tags
+//! (foreign trailing signatures relocated into `gpgsig`/`gpgsig-sha256` and restored
+//! on round-trip, nested up to `MAX_TAG_DEPTH`), strict fail-closed submodule rejection,
+//! and non-tautological canonical 256-bit BLAKE3 H3 verification (`VerifiedCommit`).
 
 use crate::error::BridgeError;
 use crate::git::BatchReader;
 use crate::store::{ShardCache, h3_from_bytes};
 use git_bolt::canonical::{
-    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, H3Digest, build_canonical_commit_v3, canonicalize_mode, encode_canonical_tree_oid,
-    sanitize_for_tty,
+    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GIT_TAG_SIG_MARKERS, H3Digest, build_canonical_commit_v3, canonicalize_mode,
+    encode_canonical_tree_oid, sanitize_for_tty,
 };
 use git_bolt::git::{GitOid, ObjectFormat};
 use std::collections::{HashMap, HashSet};
@@ -173,18 +176,65 @@ pub fn parse_commit_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedCommit, B
     Ok(ParsedCommit { tree, parents, headers, body })
 }
 
-pub fn rewrite_commit_bytes(
+/// Unfold a raw `mergetag` commit header value (continuation lines prefixed by a
+/// single `' '`) into raw embedded tag object bytes (ending in `\n`).
+pub fn unfold_mergetag_value(val: &[u8]) -> Vec<u8> {
+    let mut embedded = Vec::with_capacity(val.len() + 1);
+    for (idx, line) in val.split(|&b| b == b'\n').enumerate() {
+        if idx > 0 {
+            embedded.push(b'\n');
+            embedded.extend_from_slice(line.strip_prefix(b" ").unwrap_or(line));
+        } else {
+            embedded.extend_from_slice(line);
+        }
+    }
+    embedded.push(b'\n');
+    embedded
+}
+
+/// Fold raw embedded tag object bytes back into a `mergetag ` commit header line
+/// plus single-space-indented continuation lines (no trailing `\n`).
+fn fold_mergetag_bytes(tag_bytes: &[u8], out: &mut Vec<u8>) {
+    let trimmed = tag_bytes.strip_suffix(b"\n").unwrap_or(tag_bytes);
+    out.extend_from_slice(b"mergetag ");
+    for (idx, line) in trimmed.split(|&b| b == b'\n').enumerate() {
+        if idx > 0 {
+            out.push(b'\n');
+            out.push(b' ');
+        }
+        out.extend_from_slice(line);
+    }
+}
+
+/// Parse every `mergetag` header on `parsed` and return `(target_oid, target_type)` pairs.
+pub fn extract_mergetag_targets(parsed: &ParsedCommit, fmt: ObjectFormat) -> Result<Vec<(GitOid, String)>, BridgeError> {
+    let mut targets = Vec::new();
+    for (k, v) in &parsed.headers {
+        if k == "mergetag" {
+            let emb = unfold_mergetag_value(v);
+            let tag = parse_tag_raw(&emb, fmt)?;
+            targets.push((tag.target, tag.target_type));
+        }
+    }
+    Ok(targets)
+}
+
+pub fn rewrite_commit_bytes<F>(
     parsed: &ParsedCommit,
     dst_tree: GitOid,
     dst_parents: &[GitOid],
     src_fmt: ObjectFormat,
     dst_fmt: ObjectFormat,
-) -> Result<Vec<u8>, BridgeError> {
+    mut resolve_mergetag_target: F,
+) -> Result<Vec<u8>, BridgeError>
+where
+    F: FnMut(GitOid, &str) -> Result<GitOid, BridgeError>,
+{
     let mut out = Vec::with_capacity(parsed.body.len() + 512);
     let mut p_idx = 0usize;
     let mut first = true;
     for (k, v) in &parsed.headers {
-        if k == "gpgsig" || k == "gpgsig-sha256" || k == "bolt-tree" || k == "bolt-parent" || k == "bolt-gitlink" {
+        if k == "bolt-tree" || k == "bolt-parent" || k == "bolt-gitlink" {
             continue;
         }
         if k == "bolt-links" {
@@ -209,6 +259,18 @@ pub fn rewrite_commit_bytes(
             p_idx += 1;
             out.extend_from_slice(b"parent ");
             out.extend_from_slice(dp.to_hex().as_bytes());
+        } else if k == "mergetag" {
+            let emb_raw = unfold_mergetag_value(v);
+            let emb_parsed = parse_tag_raw(&emb_raw, src_fmt)?;
+            let dst_emb_target = if emb_parsed.target_type == "commit"
+                && let Some(pos) = parsed.parents.iter().position(|&p| p == emb_parsed.target)
+            {
+                *dst_parents.get(pos).ok_or_else(|| BridgeError::general("mergetag parent index out of range"))?
+            } else {
+                resolve_mergetag_target(emb_parsed.target, &emb_parsed.target_type)?
+            };
+            let rewritten_tag = rewrite_tag_bytes(&emb_parsed, dst_emb_target, src_fmt, dst_fmt);
+            fold_mergetag_bytes(&rewritten_tag, &mut out);
         } else {
             out.extend_from_slice(k.as_bytes());
             out.push(b' ');
@@ -305,51 +367,92 @@ pub fn parse_tag_raw(raw: &[u8], fmt: ObjectFormat) -> Result<ParsedTag, BridgeE
     Ok(ParsedTag { target, target_type, tag_name, headers, body })
 }
 
-fn strip_tag_signature(body: &[u8]) -> Vec<u8> {
-    const BLOCKS: &[(&[u8], &[u8])] = &[
-        (b"-----BEGIN PGP SIGNATURE-----", b"-----END PGP SIGNATURE-----"),
-        (b"-----BEGIN PGP MESSAGE-----", b"-----END PGP MESSAGE-----"),
-        (b"-----BEGIN SSH SIGNATURE-----", b"-----END SSH SIGNATURE-----"),
-        (b"-----BEGIN SIGNED MESSAGE-----", b"-----END SIGNED MESSAGE-----"),
-        (b"-----BEGIN PKCS7-----", b"-----END PKCS7-----"),
-    ];
-    let mut end = body.len();
-    while end > 0 && matches!(body[end - 1], b'\n' | b'\r') {
-        end -= 1;
-    }
-    let trimmed = &body[..end];
-    for &(begin_marker, end_marker) in BLOCKS {
-        if !trimmed.ends_with(end_marker) {
-            continue;
+/// Split a tag body (bytes after `\n\n`) into `(message, Some(trailing_sig))`
+/// using Git's exact `gpg-interface.c` `parse_signature()` rule: find the **last**
+/// line start beginning with one of `GIT_TAG_SIG_MARKERS`.
+fn split_git_tag_signature(msg_body: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let mut last_cut: Option<usize> = None;
+    let mut pos = 0usize;
+    while pos < msg_body.len() {
+        let tail = &msg_body[pos..];
+        if GIT_TAG_SIG_MARKERS.iter().any(|m| tail.starts_with(m)) {
+            last_cut = Some(pos);
         }
-        let end_start = trimmed.len() - end_marker.len();
-        if end_start > 0 && trimmed[end_start - 1] != b'\n' {
-            continue;
-        }
-        let search_region = &trimmed[..end_start];
-        let mut cut: Option<usize> = None;
-        let mut line_start = 0usize;
-        for line in search_region.split_inclusive(|&b| b == b'\n') {
-            let line_no_eol = line.strip_suffix(b"\n").unwrap_or(line);
-            let line_no_eol = line_no_eol.strip_suffix(b"\r").unwrap_or(line_no_eol);
-            if line_no_eol == begin_marker {
-                cut = Some(line_start);
-            }
-            line_start += line.len();
-        }
-        if let Some(pos) = cut {
-            return body[..pos].to_vec();
+        match tail.iter().position(|&b| b == b'\n') {
+            Some(nl) => pos += nl + 1,
+            None => break,
         }
     }
-    body.to_vec()
+    match last_cut {
+        Some(cut) => (&msg_body[..cut], Some(&msg_body[cut..])),
+        None => (msg_body, None),
+    }
 }
 
-pub fn rewrite_tag_bytes(parsed: &ParsedTag, dst_target: GitOid) -> Vec<u8> {
-    let clean_body = strip_tag_signature(&parsed.body);
-    let mut out = Vec::with_capacity(clean_body.len() + 256);
+/// Truncate a tag body (bytes after `\n\n`) at the **first** Git signature armor line
+/// for format-independent canonical tag comparison (matching `SPEC-v3` `mergetag` rules).
+fn strip_canonical_tag_signature(msg_body: &[u8]) -> &[u8] {
+    let mut pos = 0usize;
+    while pos < msg_body.len() {
+        let tail = &msg_body[pos..];
+        if GIT_TAG_SIG_MARKERS.iter().any(|m| tail.starts_with(m)) {
+            return &msg_body[..pos];
+        }
+        match tail.iter().position(|&b| b == b'\n') {
+            Some(nl) => pos += nl + 1,
+            None => break,
+        }
+    }
+    msg_body
+}
+
+const fn sig_header_for_format(fmt: ObjectFormat) -> &'static str {
+    match fmt {
+        ObjectFormat::Sha1 => "gpgsig",
+        ObjectFormat::Sha256 => "gpgsig-sha256",
+    }
+}
+
+/// Unfold a tag's `gpgsig` / `gpgsig-sha256` header value back into a raw trailing
+/// signature block (exact inverse of folding: strips the single leading `' '` on
+/// continuation lines and appends the stripped final `\n`, preserving any extra
+/// trailing blank lines byte-for-byte).
+fn unfold_sig_header_value(val: &[u8]) -> Vec<u8> {
+    let mut sig = Vec::with_capacity(val.len() + 1);
+    for (idx, line) in val.split(|&b| b == b'\n').enumerate() {
+        if idx > 0 {
+            sig.push(b'\n');
+            sig.extend_from_slice(line.strip_prefix(b" ").unwrap_or(line));
+        } else {
+            sig.extend_from_slice(line);
+        }
+    }
+    sig.push(b'\n');
+    sig
+}
+
+/// Rewrite an annotated tag across object formats matching Git's official
+/// `hash-function-transition.txt` / `object-file-convert.c` `convert_tag_object`:
+/// - rewrites `object <src>` to `object <dst>`,
+/// - relocates any trailing `src_fmt` signature into `gpgsig` (for SHA-1) or `gpgsig-sha256` (for SHA-256),
+/// - restores any `dst_fmt` signature header back onto the tail of the tag body (exact round-trip).
+pub fn rewrite_tag_bytes(parsed: &ParsedTag, dst_target: GitOid, src_fmt: ObjectFormat, dst_fmt: ObjectFormat) -> Vec<u8> {
+    let src_sig_hdr = sig_header_for_format(src_fmt);
+    let dst_sig_hdr = sig_header_for_format(dst_fmt);
+
+    let (has_sep, clean_msg, trailing_sig) = if let Some(msg_part) = parsed.body.strip_prefix(b"\n\n") {
+        let (clean, sig) = split_git_tag_signature(msg_part);
+        (true, clean, sig)
+    } else {
+        (false, parsed.body.as_slice(), None)
+    };
+
+    let mut restored_dst_sigs: Vec<Vec<u8>> = Vec::new();
+    let mut out = Vec::with_capacity(parsed.body.len() + 512);
     let mut first = true;
     for (k, v) in &parsed.headers {
-        if k == "gpgsig" || k == "gpgsig-sha256" {
+        if k == dst_sig_hdr {
+            restored_dst_sigs.push(unfold_sig_header_value(v));
             continue;
         }
         if !first {
@@ -365,7 +468,62 @@ pub fn rewrite_tag_bytes(parsed: &ParsedTag, dst_target: GitOid) -> Vec<u8> {
             out.extend_from_slice(v);
         }
     }
-    out.extend_from_slice(&clean_body);
+    if let Some(sig) = trailing_sig {
+        if !first {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(src_sig_hdr.as_bytes());
+        out.push(b' ');
+        let trimmed = sig.strip_suffix(b"\n").unwrap_or(sig);
+        for (idx, line) in trimmed.split(|&b| b == b'\n').enumerate() {
+            if idx > 0 {
+                out.push(b'\n');
+                out.push(b' ');
+            }
+            out.extend_from_slice(line);
+        }
+    }
+    if has_sep {
+        out.extend_from_slice(b"\n\n");
+        out.extend_from_slice(clean_msg);
+        for rs in restored_dst_sigs {
+            out.extend_from_slice(&rs);
+        }
+    } else if !restored_dst_sigs.is_empty() {
+        out.extend_from_slice(b"\n\n");
+        for rs in restored_dst_sigs {
+            out.extend_from_slice(&rs);
+        }
+    } else {
+        out.extend_from_slice(clean_msg);
+    }
+    out
+}
+
+/// Format-independent, signature-free canonical tag metadata bytes for parity
+/// verification (`tags_canonically_equal` and `canonical_object_digest`):
+/// omits `object`, `gpgsig`, `gpgsig-sha256`, and any trailing Git tag signature.
+pub fn canonical_tag_metadata_bytes(parsed: &ParsedTag) -> Vec<u8> {
+    let mut out = Vec::with_capacity(parsed.body.len() + 256);
+    let mut first = true;
+    for (k, v) in &parsed.headers {
+        if k == "object" || k == "gpgsig" || k == "gpgsig-sha256" {
+            continue;
+        }
+        if !first {
+            out.push(b'\n');
+        }
+        first = false;
+        out.extend_from_slice(k.as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(v);
+    }
+    if let Some(msg_part) = parsed.body.strip_prefix(b"\n\n") {
+        out.extend_from_slice(b"\n\n");
+        out.extend_from_slice(strip_canonical_tag_signature(msg_part));
+    } else {
+        out.extend_from_slice(&parsed.body);
+    }
     out
 }
 
@@ -489,24 +647,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strip_tag_signature_preserves_bolt_trailers_and_drops_foreign_sig() {
-        let body = b"\nRelease v5.0.0\n\nBolt-Tree: b3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0\nBolt-Commit: b3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0\n-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n";
-        let cleaned = strip_tag_signature(body);
-        let text = std::str::from_utf8(&cleaned).unwrap();
-        assert!(text.contains("Bolt-Tree: b3:"));
-        assert!(text.contains("Bolt-Commit: b3:"));
-        assert!(!text.contains("SSH SIGNATURE"));
+    fn rewrite_tag_relocates_signature_to_gpgsig_and_roundtrips_exactly() {
+        let st = GitOid::from_hex(&"11".repeat(20), ObjectFormat::Sha1).unwrap();
+        let dt = GitOid::from_hex(&"aa".repeat(32), ObjectFormat::Sha256).unwrap();
+        let raw_sha1 = format!(
+            "object {}\ntype commit\ntag v5.0.0\ntagger A <a@b> 1 +0000\n\nRelease v5.0.0\n\nBolt-Tree: b3:{}\nBolt-Commit: b3:{}\n-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n",
+            st.to_hex(),
+            "a".repeat(52),
+            "b".repeat(52),
+        );
+        let p1 = parse_tag_raw(raw_sha1.as_bytes(), ObjectFormat::Sha1).unwrap();
+        let raw_sha256 = rewrite_tag_bytes(&p1, dt, ObjectFormat::Sha1, ObjectFormat::Sha256);
+        let s256 = std::str::from_utf8(&raw_sha256).unwrap();
+        assert!(s256.contains(&format!("object {}\n", dt.to_hex())));
+        assert!(s256.contains("gpgsig -----BEGIN SSH SIGNATURE-----\n AAAA\n -----END SSH SIGNATURE-----\n\nRelease v5.0.0\n"));
+        assert!(s256.contains("Bolt-Tree: b3:"));
+        assert!(s256.contains("Bolt-Commit: b3:"));
+        // Round-trip SHA-256 -> SHA-1 must recover the exact original SHA-1 tag bytes!
+        let p2 = parse_tag_raw(&raw_sha256, ObjectFormat::Sha256).unwrap();
+        let rt_sha1 = rewrite_tag_bytes(&p2, st, ObjectFormat::Sha256, ObjectFormat::Sha1);
+        assert_eq!(rt_sha1, raw_sha1.as_bytes(), "SHA-1 -> SHA-256 -> SHA-1 tag roundtrip must be byte-exact");
+        assert_eq!(canonical_tag_metadata_bytes(&p1), canonical_tag_metadata_bytes(&p2));
+
+        // Extra trailing blank line after signature (`\n\n`) must also round-trip byte-for-byte!
+        let raw_extra_blank = format!(
+            "object {}\ntype commit\ntag v5.0.1\ntagger A <a@b> 1 +0000\n\nmsg\n-----BEGIN PGP SIGNATURE-----\nAAA\n-----END PGP SIGNATURE-----\n\n",
+            st.to_hex(),
+        );
+        let eb1 = parse_tag_raw(raw_extra_blank.as_bytes(), ObjectFormat::Sha1).unwrap();
+        let eb256 = rewrite_tag_bytes(&eb1, dt, ObjectFormat::Sha1, ObjectFormat::Sha256);
+        let eb2 = parse_tag_raw(&eb256, ObjectFormat::Sha256).unwrap();
+        let eb_rt = rewrite_tag_bytes(&eb2, st, ObjectFormat::Sha256, ObjectFormat::Sha1);
+        assert_eq!(eb_rt, raw_extra_blank.as_bytes(), "extra trailing blank line after signature must round-trip byte-for-byte");
     }
 
     #[test]
-    fn rewrite_commit_translates_bolt_links_and_strips_gpgsig() {
+    fn rewrite_commit_preserves_gpgsig_translates_bolt_links_and_converts_mergetag() {
         let st = GitOid::from_hex(&"11".repeat(20), ObjectFormat::Sha1).unwrap();
         let sp = GitOid::from_hex(&"22".repeat(20), ObjectFormat::Sha1).unwrap();
         let dt = GitOid::from_hex(&"aa".repeat(32), ObjectFormat::Sha256).unwrap();
         let dp = GitOid::from_hex(&"bb".repeat(32), ObjectFormat::Sha256).unwrap();
         let raw = format!(
-            "tree {}\nparent {}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n fake\n -----END PGP SIGNATURE-----\nbolt-links blake3-v3 sha1 t={}:{} p={}:{}\n\nhello\n",
+            "tree {}\nparent {}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n fake\n -----END PGP SIGNATURE-----\nmergetag object {}\n type commit\n tag v1\n tagger A <a@b> 1 +0000\n \n release\n -----BEGIN SSH SIGNATURE-----\n SIG\n -----END SSH SIGNATURE-----\nbolt-links blake3-v3 sha1 t={}:{} p={}:{}\n\nhello\n",
             st.to_hex(),
+            sp.to_hex(),
             sp.to_hex(),
             st.to_hex(),
             "33".repeat(32),
@@ -514,11 +698,18 @@ mod tests {
             "44".repeat(32),
         );
         let parsed = parse_commit_raw(raw.as_bytes(), ObjectFormat::Sha1).unwrap();
-        let rewritten = rewrite_commit_bytes(&parsed, dt, &[dp], ObjectFormat::Sha1, ObjectFormat::Sha256).unwrap();
+        let rewritten = rewrite_commit_bytes(&parsed, dt, &[dp], ObjectFormat::Sha1, ObjectFormat::Sha256, |o, _| {
+            Err(BridgeError::general(format!("unexpected target {}", o.to_hex())))
+        })
+        .unwrap();
         let s = String::from_utf8(rewritten).unwrap();
         assert!(s.contains(&format!("tree {}", dt.to_hex())));
         assert!(s.contains(&format!("parent {}", dp.to_hex())));
+        assert!(s.contains("gpgsig -----BEGIN PGP SIGNATURE-----\n fake\n -----END PGP SIGNATURE-----\n"));
+        assert!(s.contains(&format!(
+            "mergetag object {}\n type commit\n tag v1\n tagger A <a@b> 1 +0000\n gpgsig -----BEGIN SSH SIGNATURE-----\n  SIG\n  -----END SSH SIGNATURE-----\n \n release\n",
+            dp.to_hex()
+        )));
         assert!(s.contains(&format!("bolt-links blake3-v3 sha256 t={}:{} p={}:{}", dt.to_hex(), "33".repeat(32), dp.to_hex(), "44".repeat(32))));
-        assert!(!s.contains("gpgsig"));
     }
 }

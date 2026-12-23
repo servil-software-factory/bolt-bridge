@@ -120,7 +120,11 @@ fn annotated_lightweight_nested_and_signed_tags_bridge_bidirectionally() {
 
     let ann_raw = git(&srv2, &home, &["cat-file", "tag", "refs/tags/ann-v1"]);
     assert!(ann_raw.contains("Bolt-Commit: b3:"), "Bolt-Commit trailer must be preserved: {ann_raw}");
-    assert!(!ann_raw.contains("SSH SIGNATURE"), "invalid foreign SSH signature must be stripped: {ann_raw}");
+    assert!(
+        ann_raw.contains("gpgsig -----BEGIN SSH SIGNATURE-----\n FAKE\n -----END SSH SIGNATURE-----\n\nRelease v1"),
+        "SHA-1 trailing SSH signature must relocate into gpgsig header (Git compatObjectFormat): {ann_raw}"
+    );
+    assert!(!ann_raw.split("\n\n").nth(1).unwrap_or("").contains("SSH SIGNATURE"), "SHA-256 tag body must not retain raw SHA-1 trailing signature: {ann_raw}");
     assert_eq!(git(&srv2, &home, &["cat-file", "-t", "refs/tags/nested-v1"]).trim(), "tag");
 
     // Push a NEW annotated tag from native SHA-256 client -> arrives cleanly on SHA-1 server!

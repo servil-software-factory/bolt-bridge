@@ -328,7 +328,15 @@ fn preserves_mid_message_markers_non_utf8_tagger_and_header_only_tag_newline() {
     assert!(dst_prose.contains("More release notes after example!"), "mid-message prose was wrongly truncated: {dst_prose}");
     let dst_latin1 = git_raw_in(&dst, &home, &["cat-file", "tag", "refs/tags/latin1"], None).stdout;
     assert!(dst_latin1.windows(2).any(|w| w == [b'n', 0xe9]), "ISO-8859-1 tagger byte must be preserved");
-    assert!(!String::from_utf8_lossy(&dst_latin1).contains("PGP MESSAGE"), "trailing CRLF PGP MESSAGE must be stripped");
+    let latin1_s = String::from_utf8_lossy(&dst_latin1);
+    assert!(
+        latin1_s.contains("gpgsig -----BEGIN PGP MESSAGE-----\r\n FAKE\r\n -----END PGP MESSAGE-----\r\n\nBody\n"),
+        "trailing CRLF PGP MESSAGE must relocate into gpgsig header (Git compatObjectFormat): {latin1_s:?}"
+    );
+    assert!(
+        !latin1_s.split("\n\n").nth(1).unwrap_or("").contains("PGP MESSAGE"),
+        "SHA-256 tag body must not retain raw SHA-1 trailing signature: {latin1_s:?}"
+    );
     let dst_hdr = git_raw_in(&dst, &home, &["cat-file", "tag", "refs/tags/hdr-only"], None).stdout;
     assert!(dst_hdr.ends_with(b"\n"), "header-only tag must keep trailing newline");
 }

@@ -105,17 +105,39 @@ fn migrate_handles_gpgsig_dedup_and_ref_reachability_scoping() {
 
     let blob = git_with_input(&src, &home, &["hash-object", "-w", "--stdin"], Some(b"hello pack migrate\n")).trim().to_owned();
     let tree = git_with_input(&src, &home, &["mktree"], Some(format!("100644 blob {blob}\thello.txt\n").as_bytes())).trim().to_owned();
-    let raw_a = format!(
-        "tree {tree}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n SIG_A\n -----END PGP SIGNATURE-----\n\nsame commit\n"
+    // Compute the real canonical BLAKE3 digest of `tree` so the legacy `bolt-tree` header verifies cleanly under `git-bolt`,
+    // while being stripped on SHA-256 translation so `ca` (plain) and `cb` (carrying legacy `bolt-tree`) collapse to ONE
+    // SHA-256 commit — exercising PackWriter object-count patching (`written < expected`).
+    let ctx = git_bolt::canonical::ContextKeys::new();
+    let blob_b3 = ctx.hash_file(b"hello pack migrate\n");
+    let canon_tree = git_bolt::canonical::encode_canonical_tree_oid(&[git_bolt::canonical::CanonicalTreeEntryOid {
+        mode: b"100644".to_vec(),
+        mode_val: 0o100644,
+        name: b"hello.txt".to_vec(),
+        target: git_bolt::canonical::CanonicalTreeTargetOid::Blob(blob_b3),
+    }])
+    .unwrap();
+    let tree_b3_hex = git_bolt::hex::to_hex(&ctx.hash_dir(&canon_tree));
+    let raw_a = format!("tree {tree}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\n\nsame commit\n");
+    let raw_b =
+        format!("tree {tree}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\nbolt-tree blake3 {tree} {tree_b3_hex}\n\nsame commit\n");
+    // Two commits differing in `gpgsig` MUST stay distinct (matching Git compatObjectFormat).
+    let raw_sig_a = format!(
+        "tree {tree}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n SIG_A\n -----END PGP SIGNATURE-----\n\nsigned commit\n"
     );
-    let raw_b = format!(
-        "tree {tree}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n SIG_B\n -----END PGP SIGNATURE-----\n\nsame commit\n"
+    let raw_sig_b = format!(
+        "tree {tree}\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n SIG_B\n -----END PGP SIGNATURE-----\n\nsigned commit\n"
     );
     let ca = git_with_input(&src, &home, &["hash-object", "-t", "commit", "-w", "--stdin"], Some(raw_a.as_bytes())).trim().to_owned();
     let cb = git_with_input(&src, &home, &["hash-object", "-t", "commit", "-w", "--stdin"], Some(raw_b.as_bytes())).trim().to_owned();
+    let sa = git_with_input(&src, &home, &["hash-object", "-t", "commit", "-w", "--stdin"], Some(raw_sig_a.as_bytes())).trim().to_owned();
+    let sb = git_with_input(&src, &home, &["hash-object", "-t", "commit", "-w", "--stdin"], Some(raw_sig_b.as_bytes())).trim().to_owned();
     assert_ne!(ca, cb);
+    assert_ne!(sa, sb);
     git(&src, &home, &["update-ref", "refs/heads/main", &ca]);
     git(&src, &home, &["update-ref", "refs/heads/dup", &cb]);
+    git(&src, &home, &["update-ref", "refs/heads/sig-a", &sa]);
+    git(&src, &home, &["update-ref", "refs/heads/sig-b", &sb]);
     git(&src, &home, &["tag", "-a", "v1.0", &ca, "-m", "annotated tag"]);
 
     // Also plant an UNREACHABLE commit containing a submodule gitlink!
@@ -124,11 +146,12 @@ fn migrate_handles_gpgsig_dedup_and_ref_reachability_scoping() {
     let bad_commit_raw = format!("tree {bad_tree}\nauthor A <a@b> 1700000001 +0000\ncommitter A <a@b> 1700000001 +0000\n\ndangling sub\n");
     let _dangling = git_with_input(&src, &home, &["hash-object", "-t", "commit", "-w", "--stdin"], Some(bad_commit_raw.as_bytes()));
 
-    // 1. `--all` handles gpgsig dedup + ignores dangling submodule commit + passes fsck & verify!
+    // 1. `--all` handles legacy-header dedup + preserves distinct gpgsig commits + ignores dangling submodule commit + passes fsck & verify!
     bridge_ok(&home, &["migrate", src.to_str().unwrap(), dst.to_str().unwrap(), "--all"]);
     git(&dst, &home, &["fsck", "--full", "--strict"]);
     bridge_ok(&home, &["verify", src.to_str().unwrap(), dst.to_str().unwrap()]);
-    assert_eq!(git(&dst, &home, &["rev-parse", "refs/heads/main"]).trim(), git(&dst, &home, &["rev-parse", "refs/heads/dup"]).trim(),);
+    assert_eq!(git(&dst, &home, &["rev-parse", "refs/heads/main"]).trim(), git(&dst, &home, &["rev-parse", "refs/heads/dup"]).trim());
+    assert_ne!(git(&dst, &home, &["rev-parse", "refs/heads/sig-a"]).trim(), git(&dst, &home, &["rev-parse", "refs/heads/sig-b"]).trim());
 
     // 2. `--ref` migrates ONLY the requested ref!
     let dst_one = td.path().join("dst-one.git");

@@ -7,8 +7,8 @@ use crate::git::{
 };
 use crate::store::{ShardCache, build_index_commit, count_rev_entries, h3_from_bytes, lookup_index_h3, save_obj_b3_entries, save_rev_map_entries};
 use crate::translate::{
-    MAX_TAG_DEPTH, MAX_TREE_DEPTH, VerifiedCommit, compute_tree_b3, fail_submodule, mk_canon_entry, parse_commit_raw, parse_raw_tree, parse_tag_raw,
-    rewrite_commit_bytes, rewrite_tag_bytes,
+    MAX_TAG_DEPTH, MAX_TREE_DEPTH, VerifiedCommit, canonical_tag_metadata_bytes, compute_tree_b3, extract_mergetag_targets, fail_submodule, mk_canon_entry,
+    parse_commit_raw, parse_raw_tree, parse_tag_raw, rewrite_commit_bytes, rewrite_tag_bytes,
 };
 use git_bolt::base32::to_crockford_32;
 use git_bolt::canonical::{B3Digest, CanonicalTreeTargetOid, ContextKeys, H3Digest, encode_canonical_tree_oid, sanitize_for_tty};
@@ -94,6 +94,7 @@ struct BridgeSession {
     src_obj_cache: ShardCache,
     dst_obj_cache: ShardCache,
     commit_map: HashMap<GitOid, (GitOid, H3Digest)>,
+    in_progress_commits: HashSet<GitOid>,
     tree_map: HashMap<GitOid, (GitOid, B3Digest)>,
     blob_map: HashMap<GitOid, (GitOid, B3Digest)>,
     src_blob_b3: HashMap<GitOid, B3Digest>,
@@ -126,6 +127,7 @@ impl BridgeSession {
             src_obj_cache: ShardCache::default(),
             dst_obj_cache: ShardCache::default(),
             commit_map: HashMap::new(),
+            in_progress_commits: HashSet::new(),
             tree_map: HashMap::new(),
             blob_map: HashMap::new(),
             src_blob_b3: HashMap::new(),
@@ -253,7 +255,7 @@ impl BridgeSession {
         if sp.target_type != dp.target_type || sp.tag_name != dp.tag_name {
             return Ok(false);
         }
-        if rewrite_tag_bytes(&sp, dp.target) != rewrite_tag_bytes(&dp, dp.target) {
+        if canonical_tag_metadata_bytes(&sp) != canonical_tag_metadata_bytes(&dp) {
             return Ok(false);
         }
         match sp.target_type.as_str() {
@@ -433,9 +435,35 @@ impl BridgeSession {
         Ok((dst_tree_oid, b3))
     }
 
+    /// Peel a `mergetag` tag chain (bounded by `MAX_TAG_DEPTH` + cycle guard) to discover
+    /// any terminal commit target so `port_commit_graph` schedules it iteratively before the merge.
+    fn peel_mergetag_tag_to_commit(&mut self, mut cur: GitOid) -> Result<Option<GitOid>, BridgeError> {
+        let mut seen = HashSet::new();
+        for _ in 0..=MAX_TAG_DEPTH {
+            if !seen.insert(cur) {
+                return Err(BridgeError::general(format!("cyclic mergetag tag target {}", cur.to_hex())));
+            }
+            let (kind, raw) =
+                self.src_reader.read_object(&cur.to_hex())?.ok_or_else(|| BridgeError::general(format!("missing mergetag target tag {}", cur.to_hex())))?;
+            if kind != "tag" {
+                return Err(BridgeError::general(format!("mergetag target {} declared as tag, found {kind}", cur.to_hex())));
+            }
+            let tag = parse_tag_raw(&raw, self.pair.src.fmt())?;
+            match tag.target_type.as_str() {
+                "commit" => return Ok(Some(tag.target)),
+                "tag" => cur = tag.target,
+                _ => return Ok(None),
+            }
+        }
+        Err(BridgeError::general(format!("nested annotated tag depth exceeds {MAX_TAG_DEPTH}")))
+    }
+
     fn port_commit_graph(&mut self, tip_src: GitOid) -> Result<GitOid, BridgeError> {
         if let Some((dst_oid, _)) = self.resolve_peer_commit(tip_src)? {
             return Ok(dst_oid);
+        }
+        if self.in_progress_commits.contains(&tip_src) {
+            return Err(BridgeError::general(format!("cyclic commit/mergetag dependency involving {}", tip_src.to_hex())));
         }
         let mut stack: Vec<(GitOid, bool)> = vec![(tip_src, false)];
         let mut raw_cache: HashMap<GitOid, Vec<u8>> = HashMap::new();
@@ -457,8 +485,23 @@ impl BridgeSession {
                 return Err(BridgeError::general(format!("expected commit {}, got {kind}", oid.to_hex())));
             }
             let parsed = parse_commit_raw(&raw, self.pair.src.fmt())?;
+            let mt_targets = extract_mergetag_targets(&parsed, self.pair.src.fmt())?;
             raw_cache.insert(oid, raw);
             stack.push((oid, true));
+            for (mt_oid, mt_type) in mt_targets {
+                let dep_commit = match mt_type.as_str() {
+                    "commit" => Some(mt_oid),
+                    "tag" => self.peel_mergetag_tag_to_commit(mt_oid)?,
+                    _ => None,
+                };
+                if let Some(c) = dep_commit
+                    && c != oid
+                    && self.resolve_peer_commit(c)?.is_none()
+                    && !visited.contains(&c)
+                {
+                    stack.push((c, false));
+                }
+            }
             for p in parsed.parents.into_iter().rev() {
                 if self.resolve_peer_commit(p)?.is_none() && !visited.contains(&p) {
                     stack.push((p, false));
@@ -471,6 +514,9 @@ impl BridgeSession {
         for oid in order {
             if self.commit_map.contains_key(&oid) {
                 continue;
+            }
+            if !self.in_progress_commits.insert(oid) {
+                return Err(BridgeError::general(format!("cyclic commit/mergetag dependency involving {}", oid.to_hex())));
             }
             let raw = raw_cache.remove(&oid).ok_or_else(|| BridgeError::general("missing cached commit"))?;
             let parsed = parse_commit_raw(&raw, self.pair.src.fmt())?;
@@ -517,11 +563,34 @@ impl BridgeSession {
                 &mut self.dst_tree_b3,
                 Some((&mut self.dst_obj_cache, &mut self.new_dst_obj)),
             )?;
-            let rewritten = rewrite_commit_bytes(&parsed, dst_tree, &dst_parents, self.pair.src.fmt(), self.pair.dst.fmt())?;
+            let mut mergetag_extra: HashMap<(GitOid, String), GitOid> = HashMap::new();
+            for (mt_oid, mt_type) in extract_mergetag_targets(&parsed, self.pair.src.fmt())? {
+                if mt_type == "commit" && parsed.parents.contains(&mt_oid) {
+                    continue;
+                }
+                if !mergetag_extra.contains_key(&(mt_oid, mt_type.clone())) {
+                    let (dst_mt, actual_kind) = self.port_target(mt_oid, 0)?;
+                    if actual_kind != mt_type {
+                        return Err(BridgeError::general(format!(
+                            "mergetag target {} declared as {:?}, found {actual_kind}",
+                            mt_oid.to_hex(),
+                            sanitize_for_tty(&mt_type)
+                        )));
+                    }
+                    mergetag_extra.insert((mt_oid, mt_type), dst_mt);
+                }
+            }
+            let rewritten = rewrite_commit_bytes(&parsed, dst_tree, &dst_parents, self.pair.src.fmt(), self.pair.dst.fmt(), |target, kind| {
+                mergetag_extra
+                    .get(&(target, kind.to_owned()))
+                    .copied()
+                    .ok_or_else(|| BridgeError::general(format!("missing mergetag target {kind} {}", target.to_hex())))
+            })?;
             let dst_hex = String::from_utf8_lossy(&self.pair.dst.run(&["hash-object", "-t", "commit", "-w", "--stdin"], Some(&rewritten))?).trim().to_owned();
             let dst_oid = GitOid::from_hex(&dst_hex, self.pair.dst.fmt()).map_err(BridgeError::general)?;
             let witness = VerifiedCommit::verify(&self.ctx, oid, dst_oid, src_tree_b3, dst_tree_b3, &parent_h3s, &raw, &rewritten)?;
 
+            self.in_progress_commits.remove(&oid);
             src_commit_trees.insert(oid, parsed.tree);
             dst_commit_trees.insert(dst_oid, dst_tree);
             self.commit_map.insert(witness.src(), (witness.dst(), witness.h3()));
@@ -579,7 +648,7 @@ impl BridgeSession {
                         actual_type
                     )));
                 }
-                let rewritten = rewrite_tag_bytes(&parsed, dst_target);
+                let rewritten = rewrite_tag_bytes(&parsed, dst_target, self.pair.src.fmt(), self.pair.dst.fmt());
                 let dst_hex = String::from_utf8_lossy(&self.pair.dst.run(&["hash-object", "-t", "tag", "-w", "--stdin"], Some(&rewritten))?).trim().to_owned();
                 let dst_oid = GitOid::from_hex(&dst_hex, self.pair.dst.fmt()).map_err(BridgeError::general)?;
                 self.stats.tags_translated += 1;
@@ -991,10 +1060,8 @@ fn canonical_object_digest(
         "tag" => {
             let parsed = parse_tag_raw(&raw, repo.fmt())?;
             let target_d = canonical_object_digest(repo, reader, ctx, parsed.target, blob_b3, tree_b3, depth + 1)?;
-            let zero = GitOid::from_bytes(&vec![0u8; repo.fmt().oid_len()], repo.fmt()).expect("zero oid");
-            let meta = rewrite_tag_bytes(&parsed, zero);
-            let meta_tail = meta.iter().position(|&b| b == b'\n').map_or(&meta[..], |p| &meta[p + 1..]);
-            let meta_h = to_crockford_32(&ctx.hash_file(meta_tail));
+            let meta = canonical_tag_metadata_bytes(&parsed);
+            let meta_h = to_crockford_32(&ctx.hash_file(&meta));
             Ok(format!("tag:{meta_h}->{target_d}"))
         }
         other => Err(BridgeError::general(format!("unsupported object kind {other:?}"))),

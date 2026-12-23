@@ -17,12 +17,12 @@ Every bridged ref update MUST satisfy four invariants:
   - Submodule gitlink entries (`160000`) MUST fail closed with exit code `1` naming the submodule path and OID (never bypassing canonical BLAKE3 parity).
 - **Commits:**
   - `tree` and `parent` headers are rewritten to their paired destination OIDs.
-  - `author`, `committer`, `encoding`, `mergetag`, unknown custom headers, and message body bytes are preserved verbatim.
-  - `gpgsig` and `gpgsig-sha256` headers (and legacy v1/v2 `bolt-tree`/`bolt-parent`/`bolt-gitlink` headers) are stripped on the opposite side because signatures over foreign OIDs cannot verify.
-  - `bolt-links blake3-v3 <src_fmt> ...` headers are rewritten positionally to `bolt-links blake3-v3 <dst_fmt> ...` using the mapped tree and parent OIDs.
+  - `author`, `committer`, `encoding`, `gpgsig`, `gpgsig-sha256`, unknown custom headers, and message body bytes are preserved verbatim — matching Git's official `hash-function-transition.txt` / `extensions.compatObjectFormat` conversion byte-for-byte.
+  - Every `mergetag` header block is unfolded into its embedded tag bytes, converted identically to standalone annotated tags below (rewriting its `object <src-oid>` to `object <dst-oid>` and relocating/restoring embedded tag signatures), and re-folded — eliminating `malformed mergetag` under `git log --show-signature` and `error: bogus tag object` under `extensions.compatObjectFormat`, while maintaining 100% identical canonical `git-bolt` H3 (`b3:`) commit IDs (`SPEC-v3.md §4`).
+  - Legacy v1/v2 `bolt-tree`/`bolt-parent`/`bolt-gitlink` headers are stripped on the opposite side; `bolt-links blake3-v3 <src_fmt> ...` headers are rewritten positionally to `bolt-links blake3-v3 <dst_fmt> ...` using the mapped tree and parent OIDs.
 - **Annotated Tags:**
   - `object <src-oid>` is rewritten to `object <dst-oid>`, supporting commit, tree, blob, and nested tag-of-tag targets up to `MAX_TAG_DEPTH = 16` (failing closed on deeper nesting or cycles).
-  - Trailing foreign signature blocks (`-----BEGIN PGP SIGNATURE-----`, `-----BEGIN SSH SIGNATURE-----`, `-----BEGIN SIGNED MESSAGE-----`, `-----BEGIN PKCS7-----`) are stripped while preserving the tagger, message, and format-independent `Bolt-Tree:` / `Bolt-Commit:` trailers.
+  - Signatures follow Git's exact `hash-function-transition.txt` / `object-file-convert.c` conversion: a trailing signature block (`-----BEGIN PGP SIGNATURE-----`, `-----BEGIN PGP MESSAGE-----`, `-----BEGIN SIGNED MESSAGE-----`, or `-----BEGIN SSH SIGNATURE-----`) is relocated into a `gpgsig` header (when converting SHA-1 → SHA-256) or `gpgsig-sha256` header (when converting SHA-256 → SHA-1), while any signature header matching the destination format is restored back onto the tail of the tag body — preserving byte-exact round-trip parity with Git's `extensions.compatObjectFormat` while preserving the tagger, message, and format-independent `Bolt-Tree:` / `Bolt-Commit:` trailers.
 
 ## 3. Storage & Interoperability Formats
 

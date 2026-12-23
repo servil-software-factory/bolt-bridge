@@ -6,8 +6,8 @@ use crate::error::BridgeError;
 use crate::git::{RefTxOp, RepoPair, acquire_lock, is_reserved_bridge_ref};
 use crate::store::{build_index_commit, save_obj_b3_entries, save_rev_map_entries};
 use crate::translate::{
-    MAX_TAG_DEPTH, VerifiedCommit, compute_tree_b3, fail_submodule, mk_canon_entry, parse_commit_raw, parse_raw_tree, parse_tag_raw, rewrite_commit_bytes,
-    rewrite_tag_bytes,
+    MAX_TAG_DEPTH, VerifiedCommit, compute_tree_b3, extract_mergetag_targets, fail_submodule, mk_canon_entry, parse_commit_raw, parse_raw_tree, parse_tag_raw,
+    rewrite_commit_bytes, rewrite_tag_bytes,
 };
 use flate2::{Compression, write::ZlibEncoder};
 use git_bolt::canonical::{B3Digest, CanonicalTreeTargetOid, ContextKeys, H3Digest, encode_canonical_tree_oid, sanitize_for_tty};
@@ -506,29 +506,193 @@ pub fn cmd_migrate(
     dst_tree_b3.clear();
     drop(raw_trees);
 
+    let mut tag_map: FxHashMap<GitOid, (GitOid, usize)> = FxHashMap::default();
+    let mut parsed_tags: FxHashMap<GitOid, crate::translate::ParsedTag> = FxHashMap::default();
+    for (&oid, raw) in &raw_tags {
+        parsed_tags.insert(oid, parse_tag_raw(raw, pair.src.fmt())?);
+    }
+    let mut src_reader_opt: Option<crate::git::BatchReader> = None;
+
+    // Peel a `mergetag` tag chain (bounded by `MAX_TAG_DEPTH` + cycle guard) to discover
+    // any terminal commit dependency so Kahn's topological scheduler orders it before the merge.
+    let mut peel_mergetag_commit = |mut cur: GitOid| -> Result<Option<GitOid>, BridgeError> {
+        let mut seen = FxHashSet::default();
+        for _ in 0..=MAX_TAG_DEPTH {
+            if !seen.insert(cur) {
+                return Err(BridgeError::general(format!("cyclic mergetag tag target {}", cur.to_hex())));
+            }
+            if !parsed_tags.contains_key(&cur) {
+                let reader = match &mut src_reader_opt {
+                    Some(r) => r,
+                    None => {
+                        src_reader_opt = Some(pair.src.reader()?);
+                        src_reader_opt.as_mut().expect("just initialized")
+                    }
+                };
+                let (kind, raw) =
+                    reader.read_object(&cur.to_hex())?.ok_or_else(|| BridgeError::general(format!("missing mergetag target tag {}", cur.to_hex())))?;
+                if kind != "tag" {
+                    return Err(BridgeError::general(format!("mergetag target {} declared as tag, found {kind}", cur.to_hex())));
+                }
+                parsed_tags.insert(cur, parse_tag_raw(&raw, pair.src.fmt())?);
+            }
+            let tag = &parsed_tags[&cur];
+            match tag.target_type.as_str() {
+                "commit" => return Ok(Some(tag.target)),
+                "tag" => cur = tag.target,
+                _ => return Ok(None),
+            }
+        }
+        Err(BridgeError::general(format!("nested annotated tag depth exceeds {MAX_TAG_DEPTH}")))
+    };
+
     // Phase 3: O(V + E) Kahn wave-parallel topological commit translation + non-tautological `VerifiedCommit` H3 check!
     let commit_oids: Vec<GitOid> = raw_commits.keys().copied().collect();
     let commit_idx: FxHashMap<GitOid, usize> = commit_oids.iter().enumerate().map(|(i, &o)| (o, i)).collect();
     let mut parsed_commits: Vec<crate::translate::ParsedCommit> = Vec::with_capacity(commit_oids.len());
+    let mut mergetag_deps: Vec<Vec<(GitOid, String)>> = Vec::with_capacity(commit_oids.len());
     let mut commit_indeg = vec![0u32; commit_oids.len()];
     let mut commit_children: Vec<Vec<usize>> = vec![Vec::new(); commit_oids.len()];
     for (i, &oid) in commit_oids.iter().enumerate() {
         let parsed = parse_commit_raw(&raw_commits[&oid], pair.src.fmt())?;
-        let mut seen_parents: FxHashSet<usize> = FxHashSet::default();
+        let mt_targets = extract_mergetag_targets(&parsed, pair.src.fmt())?;
+        let mut seen_deps: FxHashSet<usize> = FxHashSet::default();
         for &p in &parsed.parents {
             let &pi = commit_idx.get(&p).ok_or_else(|| BridgeError::general("missing reachable parent commit"))?;
-            if seen_parents.insert(pi) {
+            if seen_deps.insert(pi) {
+                commit_indeg[i] += 1;
+                commit_children[pi].push(i);
+            }
+        }
+        // Any commit named directly OR transitively via a `type tag` `mergetag` header must be translated first.
+        for (target, kind) in &mt_targets {
+            let dep_commit = match kind.as_str() {
+                "commit" => Some(*target),
+                "tag" => peel_mergetag_commit(*target)?,
+                _ => None,
+            };
+            if let Some(c_oid) = dep_commit
+                && let Some(&pi) = commit_idx.get(&c_oid)
+                && pi != i
+                && seen_deps.insert(pi)
+            {
                 commit_indeg[i] += 1;
                 commit_children[pi].push(i);
             }
         }
         parsed_commits.push(parsed);
+        mergetag_deps.push(mt_targets);
+    }
+
+    // On-demand tag translator for nested `mergetag` (`type tag`) headers encountered during Phase 3.
+    #[allow(clippy::too_many_arguments)]
+    fn translate_tag_on_demand(
+        soid: GitOid,
+        depth: usize,
+        pair: &RepoPair,
+        parsed_tags: &mut FxHashMap<GitOid, crate::translate::ParsedTag>,
+        src_reader_opt: &mut Option<crate::git::BatchReader>,
+        commit_map: &FxHashMap<GitOid, (GitOid, H3Digest)>,
+        tree_map: &FxHashMap<GitOid, (GitOid, B3Digest, B3Digest)>,
+        blob_map: &FxHashMap<GitOid, (GitOid, B3Digest)>,
+        tag_map: &mut FxHashMap<GitOid, (GitOid, usize)>,
+        writer: &Mutex<PackWriter>,
+        stats: &mut MigrateStats,
+    ) -> Result<(GitOid, usize), BridgeError> {
+        if let Some(&mapped) = tag_map.get(&soid) {
+            return Ok(mapped);
+        }
+        if depth > MAX_TAG_DEPTH {
+            return Err(BridgeError::general(format!("nested annotated tag depth exceeds {MAX_TAG_DEPTH}")));
+        }
+        if !parsed_tags.contains_key(&soid) {
+            let reader = match src_reader_opt {
+                Some(r) => r,
+                None => {
+                    *src_reader_opt = Some(pair.src.reader()?);
+                    src_reader_opt.as_mut().expect("just initialized")
+                }
+            };
+            let (kind, raw) =
+                reader.read_object(&soid.to_hex())?.ok_or_else(|| BridgeError::general(format!("missing mergetag target tag {}", soid.to_hex())))?;
+            if kind != "tag" {
+                return Err(BridgeError::general(format!("mergetag target {} declared as tag, found {kind}", soid.to_hex())));
+            }
+            parsed_tags.insert(soid, parse_tag_raw(&raw, pair.src.fmt())?);
+        }
+        let parsed = parsed_tags[&soid].clone();
+        let (dst_target, tag_depth) = match parsed.target_type.as_str() {
+            "commit" => {
+                let &(d, _) = commit_map
+                    .get(&parsed.target)
+                    .ok_or_else(|| BridgeError::general(format!("missing mergetag tag target commit {}", parsed.target.to_hex())))?;
+                (d, 1usize)
+            }
+            "tree" => {
+                let &(d, _, _) =
+                    tree_map.get(&parsed.target).ok_or_else(|| BridgeError::general(format!("missing mergetag tag target tree {}", parsed.target.to_hex())))?;
+                (d, 1usize)
+            }
+            "blob" => {
+                let &(d, _) =
+                    blob_map.get(&parsed.target).ok_or_else(|| BridgeError::general(format!("missing mergetag tag target blob {}", parsed.target.to_hex())))?;
+                (d, 1usize)
+            }
+            "tag" => {
+                let (d, child_depth) = translate_tag_on_demand(
+                    parsed.target,
+                    depth + 1,
+                    pair,
+                    parsed_tags,
+                    src_reader_opt,
+                    commit_map,
+                    tree_map,
+                    blob_map,
+                    tag_map,
+                    writer,
+                    stats,
+                )?;
+                (d, child_depth + 1)
+            }
+            other => return Err(BridgeError::general(format!("unsupported tag target type {other:?}"))),
+        };
+        if tag_depth > MAX_TAG_DEPTH {
+            return Err(BridgeError::general(format!("nested annotated tag depth exceeds {MAX_TAG_DEPTH}")));
+        }
+        let rewritten = rewrite_tag_bytes(&parsed, dst_target, pair.src.fmt(), pair.dst.fmt());
+        let doid = hash_git_object(pair.dst.fmt(), "tag", &rewritten);
+        let enc = encode_pack_entry(OBJ_TAG, &rewritten)?;
+        let mut w = writer.lock().map_err(|_| BridgeError::general("pack writer mutex poisoned"))?;
+        w.write_encoded(doid, &enc)?;
+        tag_map.insert(soid, (doid, tag_depth));
+        stats.tags_migrated += 1;
+        Ok((doid, tag_depth))
     }
 
     let mut commit_map: FxHashMap<GitOid, (GitOid, H3Digest)> = FxHashMap::with_capacity_and_hasher(commit_oids.len(), Default::default());
     let mut commit_wave: Vec<usize> = (0..commit_oids.len()).filter(|&i| commit_indeg[i] == 0).collect();
     let mut commits_done = 0usize;
     while !commit_wave.is_empty() {
+        // Pre-resolve any rare nested `type tag` mergetag targets sequentially before parallel wave execution.
+        for &i in &commit_wave {
+            for (target, kind) in &mergetag_deps[i] {
+                if kind == "tag" && !tag_map.contains_key(target) {
+                    translate_tag_on_demand(
+                        *target,
+                        1,
+                        &pair,
+                        &mut parsed_tags,
+                        &mut src_reader_opt,
+                        &commit_map,
+                        &tree_map,
+                        &blob_map,
+                        &mut tag_map,
+                        &writer,
+                        &mut stats,
+                    )?;
+                }
+            }
+        }
         let process_commit = |&i: &usize| -> Result<(VerifiedCommit, Vec<u8>), BridgeError> {
             let soid = commit_oids[i];
             let parsed = &parsed_commits[i];
@@ -541,7 +705,19 @@ pub fn cmd_migrate(
                 dst_parents.push(dp);
                 parent_h3s.push(ph3);
             }
-            let rewritten = rewrite_commit_bytes(parsed, dst_tree, &dst_parents, pair.src.fmt(), pair.dst.fmt())?;
+            let rewritten = rewrite_commit_bytes(parsed, dst_tree, &dst_parents, pair.src.fmt(), pair.dst.fmt(), |target, kind| match kind {
+                "commit" => {
+                    commit_map.get(&target).map(|&(d, _)| d).ok_or_else(|| BridgeError::general(format!("missing mergetag target commit {}", target.to_hex())))
+                }
+                "tree" => {
+                    tree_map.get(&target).map(|&(d, _, _)| d).ok_or_else(|| BridgeError::general(format!("missing mergetag target tree {}", target.to_hex())))
+                }
+                "blob" => {
+                    blob_map.get(&target).map(|&(d, _)| d).ok_or_else(|| BridgeError::general(format!("missing mergetag target blob {}", target.to_hex())))
+                }
+                "tag" => tag_map.get(&target).map(|&(d, _)| d).ok_or_else(|| BridgeError::general(format!("missing mergetag target tag {}", target.to_hex()))),
+                other => Err(BridgeError::general(format!("unsupported mergetag target type {other:?}"))),
+            })?;
             let doid = hash_git_object(pair.dst.fmt(), "commit", &rewritten);
             let witness = VerifiedCommit::verify(&ctx, soid, doid, src_tb3, dst_tb3, &parent_h3s, raw, &rewritten)?;
             let enc = encode_pack_entry(OBJ_COMMIT, &rewritten)?;
@@ -574,15 +750,12 @@ pub fn cmd_migrate(
         return Err(BridgeError::general("cyclic parent commit reference encountered during migrate"));
     }
     drop(parsed_commits);
+    drop(mergetag_deps);
     drop(raw_commits);
+    drop(src_reader_opt);
 
     // Phase 4: Annotated tags with exact per-tag depth enforcement (`depth <= MAX_TAG_DEPTH`).
-    let mut tag_map: FxHashMap<GitOid, (GitOid, usize)> = FxHashMap::default();
-    let mut parsed_tags: FxHashMap<GitOid, crate::translate::ParsedTag> = FxHashMap::default();
-    for (&oid, raw) in &raw_tags {
-        parsed_tags.insert(oid, parse_tag_raw(raw, pair.src.fmt())?);
-    }
-    let mut pending_tags: Vec<GitOid> = parsed_tags.keys().copied().collect();
+    let mut pending_tags: Vec<GitOid> = parsed_tags.keys().copied().filter(|o| !tag_map.contains_key(o)).collect();
     while !pending_tags.is_empty() {
         let prev_len = pending_tags.len();
         let mut next = Vec::new();
@@ -603,7 +776,7 @@ pub fn cmd_migrate(
             if depth > MAX_TAG_DEPTH {
                 return Err(BridgeError::general(format!("nested annotated tag depth exceeds {MAX_TAG_DEPTH}")));
             }
-            let rewritten = rewrite_tag_bytes(parsed, dst_target);
+            let rewritten = rewrite_tag_bytes(parsed, dst_target, pair.src.fmt(), pair.dst.fmt());
             let doid = hash_git_object(pair.dst.fmt(), "tag", &rewritten);
             let enc = encode_pack_entry(OBJ_TAG, &rewritten)?;
             resolved_round.push((soid, doid, depth, enc));
