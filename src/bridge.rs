@@ -17,8 +17,9 @@ use crate::translate::{
     rewrite_tag_bytes,
 };
 use git_bolt::canonical::{Target, hash_file};
-use git_bolt::digest::{B3Digest, Digest};
-use git_bolt::git::{GitOid, ObjectFormat};
+use git_bolt::chain::Verifier as GbVerifier;
+use git_bolt::digest::{B3Digest, Digest, Format as GbFormat, Scope as GbScope};
+use git_bolt::git::{GitOid, GitRepo, ObjectFormat, resolve_real_git as gb_resolve_real_git};
 use git_bolt::index::{INDEX_REF, IndexRow};
 use git_bolt::text::sanitize_for_tty;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -113,11 +114,28 @@ pub fn parse_hook_lines(input: &str, fmt: ObjectFormat) -> Result<Vec<RefUpdate>
     Ok(out)
 }
 
-/// Strictly uncached (across runs) canonical object verifier using `Repo`'s scrubbed `BatchReader`
-/// (honoring `BOLT_BRIDGE_REAL_GIT`, `GIT_*` scrubbing, and fail-closed submodule checks) with
-/// O(H) in-memory memoization across all refs in a verification run.
+/// Open a `git_bolt::GitRepo` for parallel multi-worker verification ONLY when `git-bolt`'s
+/// resolved `git` executable matches `repo.real_git()` (so explicit `BOLT_BRIDGE_REAL_GIT`
+/// overrides are always honored via the pure-`Repo` fallback).
+pub(crate) fn open_fast_git_repo(repo: &Repo) -> Option<GitRepo> {
+    let gb_git = gb_resolve_real_git().ok()?;
+    if repo.real_git() != Path::new("git") {
+        let gb_canon = fs::canonicalize(&gb_git).unwrap_or(gb_git);
+        let our_canon = fs::canonicalize(repo.real_git()).unwrap_or_else(|_| repo.real_git().to_path_buf());
+        if gb_canon != our_canon {
+            return None;
+        }
+    }
+    GitRepo::open(Some(repo.dir())).ok()
+}
+
+/// Strictly uncached (across runs) canonical object verifier with O(H) in-memory memoization:
+/// uses `git-bolt`'s multi-worker parallel `Verifier` whenever `repo.real_git()` matches
+/// `git-bolt`'s resolved Git binary, and falls back seamlessly to `Repo`'s scrubbed `BatchReader`
+/// when `BOLT_BRIDGE_REAL_GIT` overrides Git to a different executable.
 pub(crate) struct CanonicalVerifier<'r> {
     repo: &'r Repo,
+    fast: Option<GbVerifier<'r>>,
     reader: BatchReader,
     blob_b3: HashMap<GitOid, B3Digest>,
     tree_b3: HashMap<GitOid, B3Digest>,
@@ -125,8 +143,9 @@ pub(crate) struct CanonicalVerifier<'r> {
 }
 
 impl<'r> CanonicalVerifier<'r> {
-    pub(crate) fn new(repo: &'r Repo) -> Result<Self, BridgeError> {
-        Ok(Self { repo, reader: repo.reader()?, blob_b3: HashMap::new(), tree_b3: HashMap::new(), commit_b3: HashMap::new() })
+    pub(crate) fn new(repo: &'r Repo, fast_repo: Option<&'r mut GitRepo>) -> Result<Self, BridgeError> {
+        let fast = fast_repo.map(|r| GbVerifier::new(r, false));
+        Ok(Self { repo, fast, reader: repo.reader()?, blob_b3: HashMap::new(), tree_b3: HashMap::new(), commit_b3: HashMap::new() })
     }
 
     pub(crate) fn reader_mut(&mut self) -> &mut BatchReader {
@@ -140,7 +159,12 @@ impl<'r> CanonicalVerifier<'r> {
         let (kind, raw) = self.reader.read_object(&oid.to_hex())?.ok_or_else(|| BridgeError::general(format!("missing object {}", oid.to_hex())))?;
         match kind.as_str() {
             "commit" => {
-                let d = compute_commit_b3(&mut self.reader, self.repo.fmt(), oid, &mut self.blob_b3, &mut self.tree_b3, &mut self.commit_b3, None)?;
+                let d = if let Some(ref mut fast) = self.fast {
+                    fast.digest(&oid, GbScope::Commit, GbFormat::B31)
+                        .map_err(|e| BridgeError::verification(format!("canonical verify {}: {}", oid.to_hex(), e.message)))?
+                } else {
+                    compute_commit_b3(&mut self.reader, self.repo.fmt(), oid, &mut self.blob_b3, &mut self.tree_b3, &mut self.commit_b3, None)?
+                };
                 Ok(format!("commit:{}", Digest::new(d)))
             }
             "tree" => {
@@ -1595,8 +1619,10 @@ fn verify_ref_snapshots(pair: &RepoPair, r1: &BTreeMap<String, GitOid>, r2: &BTr
         return Err(BridgeError::verification(mismatches.join("; ")));
     }
 
-    let mut v1 = CanonicalVerifier::new(pair.src())?;
-    let mut v2 = CanonicalVerifier::new(pair.dst())?;
+    let mut gb1 = open_fast_git_repo(pair.src());
+    let mut gb2 = open_fast_git_repo(pair.dst());
+    let mut v1 = CanonicalVerifier::new(pair.src(), gb1.as_mut())?;
+    let mut v2 = CanonicalVerifier::new(pair.dst(), gb2.as_mut())?;
 
     let mut checked = 0usize;
     for refname in k1_set {

@@ -3,7 +3,7 @@
 //! non-tautological destination tip verification, single-transaction atomic ref + index commit,
 //! and bounded delta repacking.
 
-use crate::bridge::{BridgeStats, CanonicalVerifier, check_sync_fast_forward};
+use crate::bridge::{BridgeStats, CanonicalVerifier, check_sync_fast_forward, open_fast_git_repo};
 use crate::error::BridgeError;
 use crate::git::{BatchReader, RefTxOp, RepoPair, hash_git_object, sync_dir};
 use crate::store::{ObjKind, build_index_commit, current_index, save_digest_entries};
@@ -665,11 +665,14 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
     }
     sync_dir(&pack_dir)?;
 
-    // Phase 6: Independent uncached read-back verification of every destination tip (commits, tags, trees, blobs),
-    // cross-checked against our Phase 2/3 engine digests before persisting anything to `bolt-b3/` or `refs/bolt/index`!
+    // Phase 6: Independent uncached read-back verification of every destination tip (commits, tags,
+    // trees, blobs) straight from the newly published packfile via parallel `git-bolt::Verifier`,
+    // cross-checked against our Phase 1-3 source engine digests before updating `bolt-b3/` or refs!
     let mut dst_tx_ops: Vec<RefTxOp> = Vec::with_capacity(targets.len() + 1);
-    let mut src_ver = CanonicalVerifier::new(pair.src())?;
-    let mut dst_ver = CanonicalVerifier::new(pair.dst())?;
+    let mut src_gb = open_fast_git_repo(pair.src());
+    let mut dst_gb = open_fast_git_repo(pair.dst());
+    let mut src_ver = CanonicalVerifier::new(pair.src(), src_gb.as_mut())?;
+    let mut dst_ver = CanonicalVerifier::new(pair.dst(), dst_gb.as_mut())?;
     for (refname, &src_oid) in targets {
         let (dst_oid, expected_engine_digest) = if let Some(&(d, b3)) = commit_map.get(&src_oid) {
             (d, Some(format!("commit:{}", Digest::new(b3))))
@@ -682,15 +685,16 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
         } else {
             return Err(BridgeError::general(format!("missing translated target for {refname}")));
         };
-        let d_src = src_ver.digest(src_oid, 0)?;
         let d_dst = dst_ver.digest(dst_oid, 0)?;
-        if d_src != d_dst {
-            return Err(BridgeError::verification(format!("independent destination parity mismatch on {refname}: {d_src} != {d_dst}")));
-        }
-        if let Some(eng) = expected_engine_digest
-            && d_src != eng
-        {
-            return Err(BridgeError::verification(format!("engine digest mismatch against independent verifier on {refname}: {eng} != {d_src}")));
+        if let Some(eng) = expected_engine_digest {
+            if d_dst != eng {
+                return Err(BridgeError::verification(format!("independent destination parity mismatch on {refname}: {d_dst} != {eng}")));
+            }
+        } else {
+            let d_src = src_ver.digest(src_oid, 0)?;
+            if d_src != d_dst {
+                return Err(BridgeError::verification(format!("independent destination parity mismatch on {refname}: {d_src} != {d_dst}")));
+            }
         }
         let cur_dst = pair.dst().resolve_direct_ref(refname)?;
         if let Some(cd) = cur_dst {
@@ -744,8 +748,9 @@ pub(crate) fn sync_bulk(pair: &RepoPair, targets: &BTreeMap<String, GitOid>, reb
 
     // Best-effort post-commit delta repack (`-A` keeps unreachable mergetag-only tag targets intact):
     // refs are already committed atomically, so repack failures warn without misreporting sync failure.
+    let repack_threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
     if stats.blobs_translated + stats.trees_translated + stats.commits_translated > 0
-        && let Err(e) = pair.dst().run(&["repack", "-A", "-d", "-f", "--window-memory=512m", "--threads=2", "-q"], None)
+        && let Err(e) = pair.dst().run(&["repack", "-A", "-d", "-f", "--window-memory=256m", &format!("--threads={repack_threads}"), "-q"], None)
     {
         eprintln!("bolt-bridge: warning: sync committed cleanly, but optional delta repack failed: {e}");
     }

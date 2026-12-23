@@ -11,7 +11,7 @@ fn resolve_real_git() -> PathBuf {
     {
         return PathBuf::from(p);
     }
-    PathBuf::from("git")
+    git_bolt::git::resolve_real_git().unwrap_or_else(|_| PathBuf::from("git"))
 }
 
 fn usage() -> &'static str {

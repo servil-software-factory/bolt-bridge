@@ -176,6 +176,10 @@ impl Repo {
         &self.dir
     }
 
+    pub fn real_git(&self) -> &Path {
+        &self.real_git
+    }
+
     pub const fn fmt(&self) -> ObjectFormat {
         self.fmt
     }
