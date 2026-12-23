@@ -2,6 +2,18 @@
 
 All notable changes to `bolt-bridge` are documented here.
 
+## [0.3.1] — 2026-12-23
+
+Security and correctness patch release fixing two cross-format equivalence defects reported by [`@erenyegit`](https://github.com/erenyegit) in [GHSA-ccwj-4p23-3cx5](https://github.com/servil-software-factory/bolt-bridge/security/advisories/GHSA-ccwj-4p23-3cx5).
+
+### Fixed
+- **Exact `compatObjectFormat` object-twin checks in `sync`, `pre-receive`, and `resolve_peer_commit`:**
+  - Replaced canonical-`b31`-only skip/CAS/retry comparisons with a unified, iterative, Θ(V + E), quarantine-safe `objects_match_compat` check covering commits, trees, blobs, and annotated tags (memoizing both verified matches and failing chains, checking live Git object existence on cache hits, and matching `MAX_TAG_DEPTH = 16` parity with `verify`).
+  - Commits or annotated tags signed, re-signed, stripped, or rebased onto a re-signed ancestor after initial sync are no longer silently skipped by `sync` (including `--force`), and `resolve_peer_commit` never substitutes an unsigned peer commit sharing the same `b31` digest.
+  - Upgraded checksummed local `bolt-b3/` shards to `BBRV` v5 storing `(oid, kind, digest, peer_oid)` (covering `Commit`, `Tree`, `Blob`, and `Tag`) with inductive `roundtrip_exact` propagation, while keeping backward-compatible checksummed reads of `BBRV` v4 shards and upgrading touched shards transparently to v5 on write.
+- **Exact pairwise `compatObjectFormat` verification for annotated tags (`verify` and bulk `sync` Phase 6):**
+  - Removed first-armor-marker truncation (`strip_canonical_tag_signature` / `canonical_tag_metadata_bytes`) and replaced it with pairwise exact `tags_match_compat` verification (`rewrite_tag_bytes` in either direction plus recursive target verification), catching tag message tampering after quoted armor markers (with or without `gpgsig`) as well as unsynced or stripped tag signatures.
+
 ## [0.3.0] — 2026-12-23
 
 First standalone production crate release of `bolt-bridge`, built on `git-bolt` 6.1.0 (`b31`), whose canonical 256-bit BLAKE3 commit digests match identically across SHA-1 and native SHA-256 repositories — including commits merging signed tags.
