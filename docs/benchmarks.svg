@@ -1,14 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   Provenance (self-contained, verifiable):
-  - Tool: bolt-bridge 0.3.0 (https://github.com/servil-software-factory/bolt-bridge), depending on published git-bolt 5.0.0+b3-w3rqc9...
-  - Host: x86-workhorse — AMD Ryzen Threadripper PRO 7975WX 32-Core (64 threads), Linux, Git 2.56.1
-  - Date: 2026-12-20 UTC (torvalds/linux 223-push live replay measured 2026-12-19 UTC on same host)
-  - Real high-traffic upstream subjects & measured medians:
-      * curl/curl @ ee4a5fa3 (40,909 commits, 302,622 objects): migrate = 36.43 s; live 1-commit git push SHA-1->SHA-256 = 56.2 ms, SHA-256->SHA-1 = 58.0 ms (5 alternating rounds each)
-      * neovim/neovim @ bd1947bf (39,113 commits, 334,636 objects): migrate = 76.75 s; live 1-commit git push SHA-1->SHA-256 = 58.2 ms, SHA-256->SHA-1 = 58.8 ms
-      * python/cpython @ f9c9b79e (134,897 commits, 980,624 objects): migrate = 182.75 s; live 1-commit git push SHA-1->SHA-256 = 69.7 ms, SHA-256->SHA-1 = 69.8 ms
-      * torvalds/linux @ 8d2a61e2 (1,510,927 commits, 12,049,236 objects): 223 real Linus pushes (3,597 commits) replayed across 4 client personas; 1-commit pre-receive bridge p50 = 51.3 ms (p95 = 59.2 ms)
+  - Tool: bolt-bridge 0.3.0 (https://github.com/servil-software-factory/bolt-bridge), commit 60b1c0cacd5b22508598f96ca10db0cae12e613f (b3:wg9ahjbc37sdgvndbs0ha6a6ejbsq1mrm49xxp6mc209n8cajd0h), depending on crates.io git-bolt 6.1.0
+  - Host: bench-9700x (x86-9700x) — AMD Ryzen 7 9700X (8C/16T), Linux 7.0.0-43-generic, Git 2.98.0, exclusive bench-turn lock
+  - Date: 2026-12-23T10:18:27Z
+  - Real high-traffic upstream subjects & measured medians (5 alternating rounds each direction after 1 warm-up):
+      * curl/curl @ 650a37714772 (40,957 commits, 302,713 objects): cold sync (incl. delta repack) = 52.85 s (775 c/s), verify = 2.42 s, warm no-op = 14.7 ms; live 1-commit git push SHA-1->SHA-256 = 32.2 ms, SHA-256->SHA-1 = 30.9 ms
+      * neovim/neovim @ 177799fc012d (39,138 commits, 334,654 objects): cold sync (incl. delta repack) = 116.86 s (335 c/s), verify = 6.55 s, warm no-op = 14.1 ms; live 1-commit git push SHA-1->SHA-256 = 31.9 ms, SHA-256->SHA-1 = 31.2 ms
+      * python/cpython @ f6117ef9ec63 (134,952 commits, 980,832 objects): cold sync (incl. delta repack) = 282.38 s (478 c/s), verify = 18.01 s, warm no-op = 61.9 ms; live 1-commit git push SHA-1->SHA-256 = 89.1 ms, SHA-256->SHA-1 = 90.3 ms
 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660">
   <defs>
@@ -38,7 +37,7 @@
 
   <!-- Header -->
   <text x="40" y="52" class="title">bolt-bridge — Live SHA-1 ↔ SHA-256 Git Bridge Benchmarks</text>
-  <text x="40" y="78" class="subtitle">Zero client software required · O(delta) tree reuse + canonical 256-bit BLAKE3 H3 parity verified on every commit · Lower is better</text>
+  <text x="40" y="78" class="subtitle">Zero client software required · O(delta) pure-Rust writes + canonical 256-bit BLAKE3 (b31) parity on every commit · Lower is better</text>
 
   <!-- Left Card: Live 1-Commit Bidirectional Push Latency -->
   <rect class="card" x="40" y="102" width="560" height="316" rx="12"/>
@@ -46,49 +45,49 @@
   <text x="64" y="156" class="sec-sub">End-to-end git push (green: SHA-1→SHA-256 · blue: SHA-256→SHA-1 · 5 rounds)</text>
 
   <!-- curl/curl -->
-  <text x="64" y="192" class="label">curl/curl (40,909 commits · 303k objs)</text>
-  <rect class="bar-s1" x="64" y="201" width="299" height="16" rx="4"/>
-  <text x="373" y="214" class="val-green">56.2 ms</text>
-  <rect class="bar-s2" x="64" y="221" width="309" height="16" rx="4"/>
-  <text x="383" y="234" class="val-blue">58.0 ms</text>
+  <text x="64" y="192" class="label">curl/curl (40,957 commits · 303k objs)</text>
+  <rect class="bar-s1" x="64" y="201" width="122" height="16" rx="4"/>
+  <text x="196" y="214" class="val-green">32.2 ms</text>
+  <rect class="bar-s2" x="64" y="221" width="117" height="16" rx="4"/>
+  <text x="191" y="234" class="val-blue">30.9 ms</text>
 
   <!-- neovim/neovim -->
-  <text x="64" y="264" class="label">neovim/neovim (39,113 commits · 335k objs)</text>
-  <rect class="bar-s1" x="64" y="273" width="310" height="16" rx="4"/>
-  <text x="384" y="286" class="val-green">58.2 ms</text>
-  <rect class="bar-s2" x="64" y="293" width="313" height="16" rx="4"/>
-  <text x="387" y="306" class="val-blue">58.8 ms</text>
+  <text x="64" y="264" class="label">neovim/neovim (39,138 commits · 335k objs)</text>
+  <rect class="bar-s1" x="64" y="273" width="121" height="16" rx="4"/>
+  <text x="195" y="286" class="val-green">31.9 ms</text>
+  <rect class="bar-s2" x="64" y="293" width="119" height="16" rx="4"/>
+  <text x="193" y="306" class="val-blue">31.2 ms</text>
 
   <!-- python/cpython -->
-  <text x="64" y="336" class="label">python/cpython (134,897 commits · 981k objs)</text>
-  <rect class="bar-s1" x="64" y="345" width="371" height="16" rx="4"/>
-  <text x="445" y="358" class="val-green">69.7 ms</text>
-  <rect class="bar-s2" x="64" y="365" width="372" height="16" rx="4"/>
-  <text x="446" y="378" class="val-blue">69.8 ms</text>
+  <text x="64" y="336" class="label">python/cpython (134,952 commits · 981k objs)</text>
+  <rect class="bar-s1" x="64" y="345" width="339" height="16" rx="4"/>
+  <text x="413" y="358" class="val-green">89.1 ms</text>
+  <rect class="bar-s2" x="64" y="365" width="343" height="16" rx="4"/>
+  <text x="417" y="378" class="val-blue">90.3 ms</text>
 
-  <text x="64" y="405" class="sec-sub">torvalds/linux (1.51M commits, 97k files): pre-receive hook p50 = 51.3 ms (p95 = 59.2 ms)</text>
+  <text x="64" y="405" class="sec-sub">Warm no-op sync: curl 14.7 ms · neovim 14.1 ms · cpython 61.9 ms</text>
 
-  <!-- Right Card: Bulk Initial Migration (migrate) -->
+  <!-- Right Card: Bulk Initial Migration (sync) -->
   <rect class="card" x="620" y="102" width="540" height="316" rx="12"/>
-  <text x="644" y="136" class="sec-title">One-Time Initial Migration (bolt-bridge migrate)</text>
-  <text x="644" y="156" class="sec-sub">SHA-1 → SHA-256 Packfile v2 + index-pack + BLAKE3 parity + commit lookup index</text>
+  <text x="644" y="136" class="sec-title">One-Time Initial Migration (bolt-bridge sync)</text>
+  <text x="644" y="156" class="sec-sub">SHA-1 → SHA-256 Packfile v2 + strict index-pack + verify + delta repack</text>
 
   <!-- curl -->
-  <text x="644" y="198" class="label">curl/curl — 40,909 commits (303k objects)</text>
-  <rect class="bar-mig" x="644" y="209" width="81" height="22" rx="5"/>
-  <text x="735" y="225" class="val">36.4 s  (1,123 commits/s)</text>
+  <text x="644" y="198" class="label">curl/curl — 40,957 commits (303k objects · 127 MB pack)</text>
+  <rect class="bar-mig" x="644" y="209" width="69" height="22" rx="5"/>
+  <text x="723" y="225" class="val">52.8 s  (775 commits/s)</text>
 
   <!-- neovim -->
-  <text x="644" y="264" class="label">neovim/neovim — 39,113 commits (335k objects)</text>
-  <rect class="bar-mig" x="644" y="275" width="171" height="22" rx="5"/>
-  <text x="825" y="291" class="val">76.8 s  (510 commits/s)</text>
+  <text x="644" y="264" class="label">neovim/neovim — 39,138 commits (335k objects · 147 MB pack)</text>
+  <rect class="bar-mig" x="644" y="275" width="152" height="22" rx="5"/>
+  <text x="806" y="291" class="val">116.9 s  (335 commits/s)</text>
 
   <!-- cpython -->
-  <text x="644" y="330" class="label">python/cpython — 134,897 commits (981k objects)</text>
-  <rect class="bar-mig" x="644" y="341" width="408" height="22" rx="5"/>
-  <text x="1062" y="357" class="val">182.8 s</text>
-  <text x="644" y="382" class="sec-sub">738 commits/s · Independent full-parity verify: curl 2.8 s · neovim 4.7 s · cpython 16.5 s</text>
-  <text x="644" y="405" class="sec-sub">Scales to torvalds/linux (1.51M commits, 12.05M objs) with 0 loose files</text>
+  <text x="644" y="330" class="label">python/cpython — 134,952 commits (981k objects · 752 MB pack)</text>
+  <rect class="bar-mig" x="644" y="341" width="367" height="22" rx="5"/>
+  <text x="1021" y="357" class="val">282.4 s</text>
+  <text x="644" y="382" class="sec-sub">478 commits/s · Independent full-parity verify: curl 2.4 s · neovim 6.6 s · cpython 18.0 s</text>
+  <text x="644" y="405" class="sec-sub">Every cold sync produces 1 delta-compressed packfile with 0 loose objects</text>
 
   <!-- Bottom Row: 3 Architectural Guarantees -->
   <rect class="card" x="40" y="438" width="356" height="148" rx="12"/>
@@ -101,16 +100,16 @@
   <text x="446" y="470" class="sec-title">Linearizable, Atomic CAS</text>
   <text x="446" y="512" class="stat-blue">0 split-brain</text>
   <text x="446" y="538" class="stat-desc">Single-winner lock + atomic multi-ref tx</text>
-  <text x="446" y="560" class="sec-sub">Concurrent SHA-1 vs SHA-256 races never diverge</text>
+  <text x="446" y="560" class="sec-sub">Crash-only retry journal + receive.* policy parity</text>
 
   <rect class="card" x="804" y="438" width="356" height="148" rx="12"/>
   <text x="828" y="470" class="sec-title">100% BLAKE3 Verified</text>
-  <text x="828" y="512" class="stat-amber">256-bit H3</text>
+  <text x="828" y="512" class="stat-amber">256-bit b31</text>
   <text x="828" y="538" class="stat-desc">Every commit &amp; tree checked before ref update</text>
-  <text x="828" y="560" class="sec-sub">#![forbid(unsafe_code)] · git-bolt 5.0 index v2</text>
+  <text x="828" y="560" class="sec-sub">#![forbid(unsafe_code)] · git-bolt 6.1 index v3</text>
 
   <!-- Self-contained visible provenance footer -->
-  <text x="40" y="616" class="foot">Provenance: bolt-bridge 0.3.0 + git-bolt 5.0.0 · Measured 2026-12-20 UTC on AMD Ryzen Threadripper PRO 7975WX (32C/64T), Linux, Git 2.56.1</text>
-  <text x="40" y="634" class="foot">Subjects: curl/curl @ ee4a5fa3, neovim/neovim @ bd1947bf, python/cpython @ f9c9b79e, torvalds/linux @ 8d2a61e2</text>
-  <text x="40" y="652" class="foot">Source &amp; live mirrors: https://github.com/servil-software-factory/bolt-bridge</text>
+  <text x="40" y="616" class="foot">Provenance: bolt-bridge 0.3.0 (60b1c0c / b3:wg9ahj…) + git-bolt 6.1.0 · Measured 2026-12-23 UTC on AMD Ryzen 7 9700X (8C/16T), Linux, Git 2.98.0</text>
+  <text x="40" y="634" class="foot">Subjects: curl/curl @ 650a3771, neovim/neovim @ 177799fc, python/cpython @ f6117ef9 (exclusive bench-turn timing lock)</text>
+  <text x="40" y="652" class="foot">Source &amp; methodology: https://github.com/servil-software-factory/bolt-bridge (see BENCHMARKS.md)</text>
 </svg>

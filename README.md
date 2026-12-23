@@ -58,20 +58,19 @@ We run [`tools/mirror_ci.py`](tools/mirror_ci.py) (driving standard `bolt-bridge
 
 ![bolt-bridge bare-metal benchmarks](docs/benchmarks.svg)
 
-Measured on bare-metal AMD Ryzen Threadripper PRO 7975WX (32 cores / 64 threads, Linux, Git 2.56.1) — full methodology and raw data in [`BENCHMARKS.md`](BENCHMARKS.md):
+Measured **2026-12-23 UTC** on dedicated bare-metal **AMD Ryzen 7 9700X** (8 cores / 16 threads, Linux, Git 2.98.0, `git-bolt 6.1.0`) — full methodology and individual rounds in [`BENCHMARKS.md`](BENCHMARKS.md):
 
-| Real Repository | Commits | Objects | Initial `migrate` | Independent `verify` | Live 1-Commit Push (SHA-1 → SHA-256) | Live 1-Commit Push (SHA-256 → SHA-1) |
-|---|---:|---:|---:|---:|---:|---:|
-| **`curl/curl`** | 40,909 | 302,622 | **36.4 s** | 2.8 s | **56.2 ms** | **58.0 ms** |
-| **`neovim/neovim`** | 39,113 | 334,636 | **76.8 s** | 4.7 s | **58.2 ms** | **58.8 ms** |
-| **`python/cpython`** | 134,897 | 980,624 | **182.8 s** | 16.5 s | **69.7 ms** | **69.8 ms** |
-| **`torvalds/linux`** | 1,510,927 | 12,049,236 | Full Packfile v2 | — | **51.3 ms** (`pre-receive` p50) | **51.3 ms** (`pre-receive` p50) |
+| Real Repository | Commits | Objects | Cold `sync` (incl. delta repack) | Independent `verify` | Warm No-Op `sync` | Live 1-Commit Push (SHA-1 → SHA-256) | Live 1-Commit Push (SHA-256 → SHA-1) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`curl/curl`** | 40,957 | 302,713 | **52.8 s** | **2.4 s** | 14.7 ms | **32.2 ms** | **30.9 ms** |
+| **`neovim/neovim`** | 39,138 | 334,654 | **116.9 s** | **6.6 s** | 14.1 ms | **31.9 ms** | **31.2 ms** |
+| **`python/cpython`** | 134,952 | 980,832 | **282.4 s** | **18.0 s** | 61.9 ms | **89.1 ms** | **90.3 ms** |
 
 ---
 
 ## 60-Second Quickstart
 
-Requires **Git 2.45+** (Git 2.54+ recommended if clients also use `git-bolt`) and Rust **1.94+**.
+Requires **Git 2.56+** and Rust **1.94+**.
 
 ```sh
 # 1. Build bolt-bridge
@@ -88,8 +87,8 @@ bolt-bridge verify /srv/git/app-sha1.git /srv/git/app-sha256.git
 For one-way shadow mirroring without hooks, run `bolt-bridge sync /srv/git/app-sha1.git /srv/git/app-sha256.git --all --prune` (auto-creates a missing opposite-format destination, uses the Packfile v2 bulk engine on cold peers and incremental delta translation on warm peers, and refuses non-fast-forward overwrites without `--force`).
 
 Now both endpoints are live:
-- Existing SHA-1 users keep pushing to `/srv/git/app-sha1.git` — every commit and tag appears atomically on `/srv/git/app-sha256.git` in ~60 ms.
-- Native SHA-256 users clone `/srv/git/app-sha256.git` and push natively — every commit and tag appears atomically on `/srv/git/app-sha1.git` in ~60 ms.
+- Existing SHA-1 users keep pushing to `/srv/git/app-sha1.git` — every commit and tag appears atomically on `/srv/git/app-sha256.git` in ~31–90 ms.
+- Native SHA-256 users clone `/srv/git/app-sha256.git` and push natively — every commit and tag appears atomically on `/srv/git/app-sha1.git` in ~31–90 ms.
 
 See [`MIGRATION-GUIDE.md`](MIGRATION-GUIDE.md) for the complete phased team migration playbook (including local SHA-256 development over SHA-1 forges, submodules, and rollback).
 
