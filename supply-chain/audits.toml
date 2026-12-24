@@ -1,0 +1,77 @@
+
+# cargo-vet audits file
+
+[criteria.agent-safe-to-deploy]
+description = """
+Reviewed by an AI coding agent (not a human auditor) to the safe-to-deploy standard:
+no serious security vulnerability to production software exposed to adversary-controlled input.
+Does not imply built-in safe-to-deploy, so downstream importers opt in explicitly via criteria-map.
+"""
+implies = "agent-safe-to-run"
+
+[criteria.agent-safe-to-run]
+description = """
+Reviewed by an AI coding agent (not a human auditor) to the safe-to-run standard:
+safe to compile and run in development, test, or build environments.
+Does not imply built-in safe-to-run, so downstream importers opt in explicitly via criteria-map.
+"""
+
+[[audits.blake3-servil-core]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822"
+notes = "First-party Servil Software Factory release v0.20.0+blake3-fe0acd928abee9e8997d74321e5a7ed944fb6a87e2ded43b677803d089d38ac1 (commit b11ce5e5f980; byte-reproducible .crate SHA-256 7c228752fe5d5886ec5c7ac3b915c969931eb6e5cb340631e3348f8f281726dc)."
+
+[[audits.blake3-servil-version]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822"
+notes = "First-party Servil Software Factory zero-unsafe no_std version-metadata crate for v0.20.0 (byte-reproducible .crate SHA-256 925ffc479a6f7190cda725b45a2794895a695a5486fc216d61e6c6e897cbae16)."
+
+[[audits.block-buffer]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "0.10.3 -> 0.10.4"
+notes = "Inspected full src/ diff: adds two BlockSize::USIZE == 0 soundness guards in Default::default and try_new plus doc typo fixes; no new unsafe."
+
+[[audits.cfg-if]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "1.0.4 -> 1.0.5"
+notes = "Inspected full src/ diff: crate-level doc deprecation note pointing to cfg_select! only; zero code changes."
+
+[[audits.crypto-common]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "0.1.6 -> 0.1.7"
+notes = "Inspected full diff: zero src/ changes; Cargo.toml metadata/generic-array pin update only."
+
+[[audits.either]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "1.16.0 -> 1.19.0"
+notes = "Inspected full src/ diff: pure safe Rust convenience methods (is_left_or, is_right_or, iterator impls); zero unsafe."
+
+[[audits.git-bolt]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "6.1.0+b3-0sw1zek7hkaekwrbybmd0cvm8nggrhe80b2zr7ydnhdmsw64njbh"
+notes = "First-party Servil Software Factory release v6.1.0+b3-0sw1zek7hkaekwrbybmd0cvm8nggrhe80b2zr7ydnhdmsw64njbh (commit 8064d768; multi-family audited, zero unsafe, byte-reproducible .crate)."
+
+[[audits.rustc-hash]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "2.1.1 -> 2.1.5"
+notes = "Inspected full src/ diff: pure safe Rust (const Default under nightly feature, FAST_WIDE_MUL wrapping_mul, chunks_exact(16) loop, 32-bit finish rotate/xor); zero unsafe."
+
+[[audits.sha1]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "0.10.6 -> 0.10.7"
+notes = "Inspected full src/ diff: removes optional asm backend (strictly less unsafe) and adds doc examples."
+
+[[audits.version_check]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "0.9.4 -> 0.9.5"
+notes = "Inspected full src/ diff: doc comments only; zero code changes."

@@ -1,14 +1,15 @@
+# Supply-chain dependency policy for bolt-bridge (Servil Software Factory QA bar).
+# Checked in CI via `python3 tools/dependency_policy.py`.
+
+[graph]
+all-features = true
+
 [advisories]
 version = 2
+yanked = "deny"
+unsound = "all"
+unmaintained = "all"
 ignore = []
-
-[licenses]
-version = 2
-allow = [
-    "Apache-2.0",
-    "MIT",
-    "Zlib",
-]
 
 [bans]
 multiple-versions = "warn"
@@ -18,3 +19,14 @@ wildcards = "deny"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[licenses]
+version = 2
+include-dev = true
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "TGPPL-1.0",
+    "Zlib",
+]
+confidence-threshold = 0.8

@@ -1,0 +1,97 @@
+
+# cargo-vet config file
+
+[cargo-vet]
+version = "0.10"
+
+[imports.bytecode-alliance]
+url = "https://raw.githubusercontent.com/bytecodealliance/wasmtime/main/supply-chain/audits.toml"
+
+[imports.bytecode-alliance.criteria-map]
+safe-to-deploy = "agent-safe-to-deploy"
+safe-to-run = "agent-safe-to-run"
+
+[imports.embark-studios]
+url = "https://raw.githubusercontent.com/EmbarkStudios/rust-ecosystem/main/audits.toml"
+
+[imports.embark-studios.criteria-map]
+safe-to-deploy = "agent-safe-to-deploy"
+safe-to-run = "agent-safe-to-run"
+
+[imports.google]
+url = "https://raw.githubusercontent.com/google/supply-chain/main/audits.toml"
+
+[imports.google.criteria-map]
+safe-to-deploy = "agent-safe-to-deploy"
+safe-to-run = "agent-safe-to-run"
+
+[imports.isrg]
+url = "https://raw.githubusercontent.com/divviup/libprio-rs/main/supply-chain/audits.toml"
+
+[imports.isrg.criteria-map]
+safe-to-deploy = "agent-safe-to-deploy"
+safe-to-run = "agent-safe-to-run"
+
+[imports.mozilla]
+url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
+
+[imports.mozilla.criteria-map]
+safe-to-deploy = "agent-safe-to-deploy"
+safe-to-run = "agent-safe-to-run"
+
+[policy.bolt-bridge]
+audit-as-crates-io = false
+criteria = "agent-safe-to-deploy"
+dev-criteria = "agent-safe-to-run"
+
+[[exemptions.cpufeatures]]
+version = "0.2.2"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.crc32fast]]
+version = "1.5.6"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.crossbeam-deque]]
+version = "0.8.8"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.crossbeam-epoch]]
+version = "0.9.21"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.crossbeam-utils]]
+version = "0.8.23"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.digest]]
+version = "0.9.0"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.flate2]]
+version = "1.1.11"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.generic-array]]
+version = "0.14.7"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.libc]]
+version = "0.2.192"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.miniz_oxide]]
+version = "0.9.1"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.rayon]]
+version = "1.12.0"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.simd-adler32]]
+version = "0.3.10"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.typenum]]
+version = "1.15.0"
+criteria = "agent-safe-to-deploy"
